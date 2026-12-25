@@ -1214,6 +1214,8 @@ body.focus-mode #valInstantPower { font-size: clamp(120px, 14vw, 220px); }
   box-shadow: 0 0 0 2px var(--bg-0, #090d16); pointer-events: none;
 }
 #btnStravaSync .sync-badge { background: #fff; color: #fc4c02; }
+.intervals-icu-sync-badge { background: #dd0447; }
+.nav-btn:has(.strava-sync-badge) .intervals-icu-sync-badge { right: auto; left: -5px; }
 
 /* End-of-workout "+5 min easy spin" offer */
 .easy-spin-offer {

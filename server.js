@@ -97,6 +97,8 @@ const API_BASE = (process.env.APEX_ANTHROPIC_BASE_URL || 'https://api.anthropic.
 const GEMINI_BASE = (process.env.APEX_GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
 const OPENAI_BASE = (process.env.APEX_OPENAI_BASE_URL || 'https://api.openai.com').replace(/\/+$/, '');
 const HEVY_API_KEY = (process.env.HEVY_API_KEY || '').trim();
+const INTERVALS_ICU_ATHLETE_ID = (process.env.INTERVALS_ICU_ATHLETE_ID || '').trim();
+const INTERVALS_ICU_API_KEY = (process.env.INTERVALS_ICU_API_KEY || '').trim();
 const HEVY_BASE = (process.env.APEX_HEVY_BASE_URL || 'https://api.hevyapp.com').replace(/\/+$/, '');
 const HEVY_TIMEOUT_MS = 20000;
 const HEVY_MAX_PAGES = 50;
@@ -1116,6 +1118,31 @@ async function handleStrava(req, res, urlPath, query) {
   return sendJson(res, 404, { error: 'Not found' });
 }
 
+async function handleIntervalsIcu(req, res, urlPath, query) {
+  if (req.method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' });
+  if (!isPcRequest(req)) return sendJson(res, 403, { error: 'Forbidden' });
+  const configured = !!(INTERVALS_ICU_ATHLETE_ID && INTERVALS_ICU_API_KEY);
+  if (urlPath === '/api/intervals-icu/status') return sendJson(res, 200, { configured });
+  if (urlPath !== '/api/intervals-icu/activities') return sendJson(res, 404, { error: 'Not found' });
+  if (!configured || !/^i?\d+$/.test(INTERVALS_ICU_ATHLETE_ID)) {
+    return sendJson(res, 400, { error: 'Set your Intervals.icu athlete ID and API key in .env, then restart the server.' });
+  }
+  const after = query.get('after') || '';
+  const before = query.get('before') || '';
+  const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+  const afterMs = Date.parse(after), beforeMs = Date.parse(before);
+  if (!iso.test(after) || !iso.test(before) || !Number.isFinite(afterMs) || !Number.isFinite(beforeMs) || beforeMs <= afterMs) {
+    return sendJson(res, 400, { error: 'Choose a valid start and end date for the sync.' });
+  }
+  try {
+    const { listActivities } = require('./tools/intervals-icu');
+    const activities = await listActivities(INTERVALS_ICU_ATHLETE_ID, INTERVALS_ICU_API_KEY, afterMs, beforeMs);
+    return sendJson(res, 200, { activities });
+  } catch (error) {
+    return sendJson(res, error.status || 500, { error: error.status ? error.message : 'Intervals.icu sync could not complete.' });
+  }
+}
+
 // ------------------------------------------------------------ Hevy (READ ONLY) --
 function slimHevyWorkout(w) {
   if (!w || typeof w !== 'object') return null;
@@ -1947,6 +1974,10 @@ function createServer() {
     if (urlPath.startsWith('/api/hevy/')) {
       const query = new URL(req.url, 'http://localhost').searchParams;
       return handleHevy(req, res, urlPath, query).catch((e) => { if (!res.headersSent) sendJson(res, 500, { error: e.message }); });
+    }
+    if (urlPath.startsWith('/api/intervals-icu/')) {
+      const query = new URL(req.url, 'http://localhost').searchParams;
+      return handleIntervalsIcu(req, res, urlPath, query);
     }
     if (urlPath.startsWith('/api/')) return sendJson(res, 404, { error: 'Not found' });
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Method not allowed');

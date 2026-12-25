@@ -110,7 +110,7 @@
     },
 
     async syncFromHevy(choice) {
-      if (this._hevySyncBusy) return { ok: false };
+      if (this._hevySyncBusy || this._syncBusy) return { ok: false };
       if (window.__APEX_DEMO_MODE__) {
         this.showToast('Hevy sync is disabled in Demo mode.', 'info');
         return { ok: false };

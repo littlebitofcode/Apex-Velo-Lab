@@ -133,6 +133,7 @@ class VeloApp {
     if (this.initStravaUi) this.initStravaUi();
     if (this.initStravaSyncUi) this.initStravaSyncUi();
     if (this.initHevySyncUi) this.initHevySyncUi();
+    if (this.initIntervalsIcuSyncUi) this.initIntervalsIcuSyncUi();
     if (this.bindInsightActions) this.bindInsightActions(document.getElementById('modalRideDetails'));
     if (this.initAutoBackup) this.initAutoBackup();
     if (this.initRemoteView) this.initRemoteView();
