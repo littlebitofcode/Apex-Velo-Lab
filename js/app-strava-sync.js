@@ -45,11 +45,7 @@
       }
       this.on(document.getElementById('btnStravaSync'), 'click', () => this.previewStravaSync());
       this.on(document.getElementById('btnStravaUndo'), 'click', () => this.undoLastStravaSync());
-      const strength = this.strengthLoadOptions();
-      const inAtl = document.getElementById('chkStrengthInFatigue');
-      const inCtl = document.getElementById('chkStrengthInFitness');
-      if (inAtl) { inAtl.checked = strength.inFatigue; this.on(inAtl, 'change', () => this.setStrengthLoadOptions({ inFatigue: inAtl.checked })); }
-      if (inCtl) { inCtl.checked = strength.inFitness; this.on(inCtl, 'change', () => this.setStrengthLoadOptions({ inFitness: inCtl.checked })); }
+      this.renderStrengthLoadToggles(this.strengthLoadOptions(), { bind: true });
       const modal = document.getElementById('stravaSyncModal');
       this.on(modal, 'click', (e) => {
         const b = e.target.closest('[data-sync]');
@@ -99,9 +95,24 @@
       return { inFatigue: o.inFatigue !== false, inFitness: o.inFitness === true };
     },
 
+    renderStrengthLoadToggles(options, { bind = false } = {}) {
+      for (const [key, ids] of [
+        ['inFatigue', ['chkStrengthInFatigue', 'chkIntervalsIcuStrengthInFatigue']],
+        ['inFitness', ['chkStrengthInFitness', 'chkIntervalsIcuStrengthInFitness']]
+      ]) {
+        for (const id of ids) {
+          const input = document.getElementById(id);
+          if (!input) continue;
+          input.checked = options[key];
+          if (bind) this.on(input, 'change', () => this.setStrengthLoadOptions({ [key]: input.checked }));
+        }
+      }
+    },
+
     setStrengthLoadOptions(patch) {
       const o = { ...this.strengthLoadOptions(), ...patch };
       try { localStorage.setItem(S().STRENGTH_KEY, JSON.stringify(o)); } catch (e) { /* ignore */ }
+      this.renderStrengthLoadToggles(o);
       this.refreshAnalytics();
       this.renderCalendarView();
       this.showToast(`Strength sessions ${o.inFatigue ? 'count' : 'do not count'} toward fatigue (ATL)${o.inFitness ? ' and fitness (CTL)' : ''}.`, 'info');
@@ -659,9 +670,9 @@
       const targets = [document.querySelector('.nav-btn[data-tab="history"]'), document.getElementById('btnStravaSync'), document.getElementById('histTab-sync')];
       targets.forEach(el => {
         if (!el) return;
-        let b = el.querySelector('.sync-badge');
+        let b = el.querySelector('.strava-sync-badge');
         if (!n) { if (b) b.remove(); return; }
-        if (!b) { b = document.createElement('span'); b.className = 'sync-badge num'; el.appendChild(b); }
+        if (!b) { b = document.createElement('span'); b.className = 'sync-badge num strava-sync-badge'; el.appendChild(b); }
         b.textContent = n > 99 ? '99+' : String(n);
         b.title = `${n} change${n === 1 ? '' : 's'} waiting on Strava`;
       });

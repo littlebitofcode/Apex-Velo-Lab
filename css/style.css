@@ -570,7 +570,9 @@ main { padding: 18px clamp(12px, 2vw, 28px) 48px; max-width: 1760px; margin: 0 a
 .w-card-title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
 .w-card-profile { width: 100%; height: 42px; display: block; border-radius: 6px; background: var(--surface-sunk); }
 .w-card-desc { font-size: 12.5px; color: var(--text-2); line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.w-card-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); }
+.w-card-footer { display: flex; flex-direction: column; gap: 8px; margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); }
+.w-card-footer .btn-ride-now { background: var(--b-bg); border-color: var(--b-bd); color: var(--b-fg); }
+.w-card-footer .btn-ride-now:hover { filter: brightness(1.12); }
 .w-card-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11.5px; color: var(--text-3); }
 .w-card-meta b { color: var(--text-1); font-weight: 600; }
 
@@ -1207,13 +1209,15 @@ body.focus-mode #valInstantPower { font-size: clamp(120px, 14vw, 220px); }
 @media (max-width: 640px) { .strava-sync-row .field { min-width: 0; flex: 1 1 140px; } .sync-when { min-width: 0; } }
 
 /* Strava background check: count of changes waiting (History tab + Sync button) */
-.nav-btn, #btnStravaSync { position: relative; }
+.nav-btn, #btnStravaSync, #intervalsIcuPreview { position: relative; }
 .sync-badge {
   position: absolute; top: -5px; right: -5px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
   background: #fc4c02; color: #fff; font-size: 11px; font-weight: 800; line-height: 18px; text-align: center;
   box-shadow: 0 0 0 2px var(--bg-0, #090d16); pointer-events: none;
 }
 #btnStravaSync .sync-badge { background: #fff; color: #fc4c02; }
+.intervals-icu-sync-badge { background: #dd0447; }
+.nav-btn:has(.strava-sync-badge) .intervals-icu-sync-badge { right: auto; left: -5px; }
 
 /* End-of-workout "+5 min easy spin" offer */
 .easy-spin-offer {
@@ -2601,7 +2605,6 @@ a.btn, a.btn:hover { text-decoration: none; }
   html:not(.apex-native) .workout-preset-card .w-card-profile { grid-column: 1 / -1; height: 26px; }
   html:not(.apex-native) .workout-preset-card:not(.selected) .w-card-desc { display: none; }
   html:not(.apex-native) .workout-preset-card .w-card-desc { grid-column: 1 / -1; -webkit-line-clamp: 4; }
-  html:not(.apex-native) .workout-preset-card .btn-ride-now { min-width: 76px; }
   html:not(.apex-native) .workout-preset-card .w-card-footer { grid-column: 1 / -1; margin: 0; padding: 0; border: 0; }
   html:not(.apex-native) .workout-cards-grid.short > .workout-preset-card:nth-of-type(n + 13):not(.selected) { display: none; }
   html:not(.apex-native) .workout-cards-grid.short > .catalog-more { display: inline-flex; justify-content: center; }
