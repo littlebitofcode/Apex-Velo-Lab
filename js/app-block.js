@@ -143,6 +143,7 @@
 
     /** Called after rides change (new ride, import, sync). Announces new suggestions. */
     reviewTrainingBlock({ announce = true } = {}) {
+      if (this.refreshTraining) this.refreshTraining();
       if (!this.blockPlanner || !this.blockPlanner.block) return [];
       let fresh = [];
       try {
@@ -186,7 +187,9 @@
       if (!card || !this.blockPlanner) return;
       const b = this.blockPlanner.block;
       card.hidden = !b;
-      if (welcome) welcome.hidden = !!b;
+      const own = document.getElementById('ownPlanCard'), ownPlan = this.ownPlanCardHtml ? this.ownPlanCardHtml() : '';
+      if (own) { own.hidden = !ownPlan; own.innerHTML = ownPlan; if (ownPlan) own.querySelector('button').addEventListener('click', () => { this._trWeek = null; this.switchTab('training'); }); }
+      if (welcome) welcome.hidden = !!b || !!ownPlan;
       if (this.updateCoachGoButton) this.updateCoachGoButton();
       if (this.renderCoachPlanToday) this.renderCoachPlanToday();
       this.setText('blockHeaderChip', b ? `${b.weeks.length} weeks` : 'Periodised plan');
@@ -263,6 +266,7 @@
 
     /** Calendar card for a planned (not yet ridden) session. */
     plannedCardHtml(s, mini = false) {
+      if (s.training) return this.trainingCardHtml(s, mini);
       const F = P().FOCUS[s.focus] || {};
       const missed = s.status === 'missed';
       if (mini) {
@@ -280,12 +284,14 @@
     /** Planned sessions (not done) by date, for the calendar views. */
     plannedByDay() {
       const m = new Map();
-      if (!this.blockPlanner || !this.blockPlanner.block) return m;
-      this.blockPlanner.allSessions().forEach(s => {
+      const add = (s) => {
         if (s.status === 'done' || s.status === 'skipped') return;
         if (!m.has(s.date)) m.set(s.date, []);
         m.get(s.date).push(s);
-      });
+      };
+      const year = this.trainingState ? VeloTraining.year(this.trainingState()) : null; // a dated plan of the rider's own stands in for the block on its days
+      if (this.blockPlanner && this.blockPlanner.block) this.blockPlanner.allSessions().filter((s) => !year || !VeloYearPlan.covers(year, s.date)).forEach(add);
+      if (this.trainingPlanned) this.trainingPlanned().forEach(add);
       return m;
     }
   });
