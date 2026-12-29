@@ -6,6 +6,33 @@
   const backupPrefix = 'intervals_icu_sync_backup:';
   const sameRecord = (left, right) => VeloStravaSync.stable(left) === VeloStravaSync.stable(right);
 
+  function recordingSamples(streams) {
+    const times = streams?.time;
+    if (!Array.isArray(times) || times.length < 5) return null;
+    const channels = [
+      ['watts', 'power', 1], ['heartrate', 'hr', 1], ['cadence', 'cadence', 1],
+      ['velocity_smooth', 'speed', 3.6], ['distance', 'dist', 0.001], ['altitude', 'alt', 1]
+    ].filter(([type]) => Array.isArray(streams[type]) && streams[type].length === times.length);
+    const samples = [];
+    let start, previous;
+    for (const [index, seconds] of times.entries()) {
+      if (!Number.isFinite(seconds) || seconds < 0) continue;
+      start ??= seconds;
+      const time = Math.round(seconds - start) + 1;
+      if (time <= previous) continue;
+      const sample = { time };
+      for (const [type, key, scale] of channels) {
+        const value = streams[type][index];
+        if (Number.isFinite(value) && (value >= 0 || key === 'alt')) sample[key] = value * scale;
+      }
+      if (previous && time - previous > VeloStravaSync.STREAM_MAX_GAP_S) sample.segmentStart = true;
+      samples.push(sample);
+      previous = time;
+    }
+    return samples.length >= 5 && samples.some(sample => sample.power > 0 || sample.hr > 0 || sample.cadence > 0 || sample.speed > 0 || sample.dist > 0)
+      ? samples : null;
+  }
+
   function planIntervalsIcu(activities, history, opts) {
     const byId = new Map(history.map(record => [record.id, record]));
     const stravaIds = new Set(history.flatMap(record => [record.stravaActivityId, record.strava?.activityId, VeloStravaSync.linkOf(record)]).filter(Boolean).map(String));
@@ -27,9 +54,28 @@
           continue;
         }
       }
-      const { strava, stravaActivityId, ...summary } = VeloStravaSync.toRecord({ ...activity, name }, opts, existing);
+      const { recording, ...details } = activity;
+      const priorSummary = existing?.samples ? { ...existing, samples: undefined } : existing;
+      const { strava, stravaActivityId, ...summary } = VeloStravaSync.toRecord({ ...details, name }, opts, priorSummary);
       if (!summary.date || !(summary.duration > 0)) continue;
       const record = { ...existing, ...summary, id, source, intervalsIcuActivityId: activity.id };
+      const samples = existing?.samples?.length ? existing.samples : recording;
+      if (samples?.length && summary.activityType === 'ride') {
+        const metrics = VeloRideImporter.summarize(samples, summary.ftpAtRide, {});
+        record.samples = metrics.samples;
+        record.samplesCount = metrics.samplesCount;
+        record.streams = 'ok';
+        if (metrics.maxWatts > 0) {
+          for (const key of ['avgWatts', 'maxWatts', 'np', 'kj', 'if', 'tss']) record[key] = metrics[key];
+          record.tssMethod = 'power-stream';
+          record.tssEstimated = false;
+        }
+        for (const key of ['maxSpeedKmh', 'maxCadence', 'maxHr', 'avgCadence', 'avgHr', 'distanceKm', 'totalDistanceMeters',
+          'totalCalories', 'elevationGainM', 'elevationLossM']) {
+          if (metrics[key] > 0 && (!record[key] || key.startsWith('max'))) record[key] = metrics[key];
+        }
+        if (record.distanceKm) record.avgSpeedKmh = Math.round(record.distanceKm * 36000 / record.duration) / 10;
+      }
       if (existing) {
         if (VeloStravaSync.stable(record) !== VeloStravaSync.stable(existing)) updated.push(record);
       } else {
@@ -131,6 +177,34 @@
       return result.activities;
     },
 
+    async fetchIntervalsIcuRecordings(activities, plan, { newOnly = false } = {}) {
+      const byId = indexById(activities);
+      const candidates = new Map();
+      const consider = record => {
+        if (record.source !== source || record.activityType !== 'ride' || record.samples?.length) return;
+        const activity = byId.get(record.intervalsIcuActivityId);
+        if (activity) candidates.set(activity.id, activity);
+      };
+      plan.added.forEach(consider);
+      if (!newOnly) this.completedWorkouts.forEach(consider);
+      let fetched = 0, missing = 0, error = '';
+      for (const activity of candidates.values()) {
+        if (!newOnly) element('Status').textContent = `Reading ride recordings ${fetched + missing + 1}/${candidates.size}...`;
+        try {
+          const response = await fetch(`api/intervals-icu/streams?id=${encodeURIComponent(activity.id)}`, { cache: 'no-store' });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || `Recording request failed (HTTP ${response.status}).`);
+          const samples = recordingSamples(result.streams);
+          if (samples) { activity.recording = samples; fetched++; }
+          else missing++;
+        } catch (failure) {
+          error = failure.message;
+          break;
+        }
+      }
+      return { fetched, missing, error };
+    },
+
     async previewIntervalsIcuSync() {
       if (this._intervalsIcuBusy) return;
       const choice = this._intervalsIcuChoice;
@@ -146,10 +220,15 @@
       status.textContent = 'Reading Intervals.icu activities...';
       try {
         const activities = await this.fetchIntervalsIcuRange(choice);
-        const plan = planIntervalsIcu(activities, this.completedWorkouts, this.syncOptions());
+        let plan = planIntervalsIcu(activities, this.completedWorkouts, this.syncOptions());
+        const recordings = await this.fetchIntervalsIcuRecordings(activities, plan);
+        if (recordings.fetched) plan = planIntervalsIcu(activities, this.completedWorkouts, this.syncOptions());
         this._intervalsIcuPreview = { activities, plan };
         this.setIntervalsIcuBadge(0);
         status.textContent = `${plan.added.length} new, ${plan.updated.length} updated, ${plan.skipped.length} possible duplicates skipped.`;
+        if (recordings.fetched) status.textContent += ` Ride recordings: ${recordings.fetched}.`;
+        if (recordings.missing) status.textContent += ` Summary only: ${recordings.missing}.`;
+        if (recordings.error) status.textContent += ` Some recordings could not be loaded. ${recordings.error} Sync again to retry.`;
         const list = element('List');
         list.replaceChildren();
         for (const [label, items] of [['New', plan.added.map(record => record.title)], ['Updated', plan.updated.map(record => record.title)], ['Skipped', plan.skipped]]) {
@@ -307,8 +386,12 @@
         if (choice !== this._intervalsIcuChoice || this._intervalsIcuBusy || this._intervalsIcuPreview || !preference(checkKey, true)) return null;
         const plan = planIntervalsIcu(activities, this.completedWorkouts, this.syncOptions());
         let pending = plan.put.length;
-        if (plan.added.length && preference(autoKey, false) && !document.querySelector('.modal-overlay.open') &&
-            await this.applyIntervalsIcuSync({ activities, newOnly: true })) pending = plan.updated.length;
+        if (plan.added.length && preference(autoKey, false) && !this.isPlaying && !document.querySelector('.modal-overlay.open')) {
+          await this.fetchIntervalsIcuRecordings(activities, plan, { newOnly: true });
+          if (choice !== this._intervalsIcuChoice || this._intervalsIcuBusy || this._intervalsIcuPreview || !preference(checkKey, true)) return null;
+          if (preference(autoKey, false) && !document.querySelector('.modal-overlay.open') &&
+              await this.applyIntervalsIcuSync({ activities, newOnly: true })) pending = plan.updated.length;
+        }
         this.setIntervalsIcuBadge(pending);
         return plan;
       } catch {

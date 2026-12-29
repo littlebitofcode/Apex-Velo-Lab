@@ -10,6 +10,32 @@
  */
 class VeloExport {
   // ---------------------------------------------------------------- shared --
+  static buildZwo(workout) {
+    if (!Array.isArray(workout?.intervals) || !workout.intervals.length) {
+      throw new Error('This workout has no intervals to export.');
+    }
+    const steps = workout.intervals.map(({ duration, pctFtp, cadence }, index) => {
+      const seconds = Math.round(Number(duration));
+      const power = Number(pctFtp) / 100;
+      if (!Number.isSafeInteger(seconds) || seconds <= 0 || pctFtp == null || !Number.isFinite(power) || power < 0) {
+        throw new Error(`Workout interval ${index + 1} has an invalid duration or power target.`);
+      }
+      const rpm = Math.round(Number(cadence));
+      const cadenceAttr = Number.isSafeInteger(rpm) && rpm > 0 ? ` Cadence="${rpm}"` : '';
+      return `    <SteadyState Duration="${seconds}" Power="${power}"${cadenceAttr}/>`;
+    });
+    return [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<workout_file>',
+      '  <author>Apex Velo Lab</author>',
+      `  <name>${this.xmlEscape(workout.title || 'Workout')}</name>`,
+      `  <description>${this.xmlEscape(workout.desc || '')}</description>`,
+      '  <sportType>bike</sportType>',
+      '  <workout>', ...steps, '  </workout>',
+      '</workout_file>', ''
+    ].join('\n');
+  }
+
   static FIT_EPOCH_OFFSET = 631065600; // seconds between 1970-01-01 and 1989-12-31 (FIT epoch)
 
   static startDateOf(ride, samples) {

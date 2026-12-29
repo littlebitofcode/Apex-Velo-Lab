@@ -1119,23 +1119,56 @@ async function handleStrava(req, res, urlPath, query) {
 }
 
 async function handleIntervalsIcu(req, res, urlPath, query) {
-  if (req.method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed' });
+  const calendar = urlPath === '/api/intervals-icu/calendar';
+  if (req.method !== (calendar ? 'POST' : 'GET')) return sendJson(res, 405, { error: 'Method not allowed' });
   if (!isPcRequest(req)) return sendJson(res, 403, { error: 'Forbidden' });
   const configured = !!(INTERVALS_ICU_ATHLETE_ID && INTERVALS_ICU_API_KEY);
   if (urlPath === '/api/intervals-icu/status') return sendJson(res, 200, { configured });
-  if (urlPath !== '/api/intervals-icu/activities') return sendJson(res, 404, { error: 'Not found' });
+  const streams = urlPath === '/api/intervals-icu/streams';
+  if (!calendar && !streams && urlPath !== '/api/intervals-icu/activities') return sendJson(res, 404, { error: 'Not found' });
   if (!configured || !/^i?\d+$/.test(INTERVALS_ICU_ATHLETE_ID)) {
     return sendJson(res, 400, { error: 'Set your Intervals.icu athlete ID and API key in .env, then restart the server.' });
+  }
+  if (calendar) {
+    const { origin, host } = req.headers;
+    const fetchSite = req.headers['sec-fetch-site'];
+    if ((origin && ![`http://${host}`, `https://${host}`].includes(origin)) ||
+        (fetchSite && !['same-origin', 'none'].includes(fetchSite))) {
+      return sendJson(res, 403, { error: 'Open Apex on this server to add workouts to the calendar.' });
+    }
+    if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+      return sendJson(res, 415, { error: 'Expected a JSON workout request.' });
+    }
+    try {
+      const payload = JSON.parse(await readBody(req, 256 * 1024));
+      const { date, name, zwo } = payload || {};
+      const isoDay = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00Z`) : null;
+      if (!isoDay || !Number.isFinite(isoDay.getTime()) || isoDay.toISOString().slice(0, 10) !== date ||
+          typeof name !== 'string' || !name.trim() || name.length > 255 || typeof zwo !== 'string' ||
+          !/^(?:<\?xml [^?]+\?>\s*)?<workout_file>[\s\S]+<\/workout_file>\s*$/.test(zwo) || /<!\s*(?:DOCTYPE|ENTITY)\b/i.test(zwo)) {
+        return sendJson(res, 400, { error: 'Expected a valid calendar date and a ZWO workout.' });
+      }
+      const { addCalendarWorkout } = require('./tools/intervals-icu');
+      const event = await addCalendarWorkout(INTERVALS_ICU_ATHLETE_ID, INTERVALS_ICU_API_KEY, { date, name: name.trim(), zwo });
+      return sendJson(res, 201, { id: event.id, date });
+    } catch (error) {
+      if (error instanceof SyntaxError) return sendJson(res, 400, { error: 'Invalid workout request.' });
+      return sendJson(res, error.status || 502, { error: error.status ? error.message : 'Could not add the workout to Intervals.icu.' });
+    }
   }
   const after = query.get('after') || '';
   const before = query.get('before') || '';
   const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
   const afterMs = Date.parse(after), beforeMs = Date.parse(before);
-  if (!iso.test(after) || !iso.test(before) || !Number.isFinite(afterMs) || !Number.isFinite(beforeMs) || beforeMs <= afterMs) {
+  if (!streams && (!iso.test(after) || !iso.test(before) || !Number.isFinite(afterMs) || !Number.isFinite(beforeMs) || beforeMs <= afterMs)) {
     return sendJson(res, 400, { error: 'Choose a valid start and end date for the sync.' });
   }
   try {
-    const { listActivities } = require('./tools/intervals-icu');
+    const { listActivities, getActivityStreams } = require('./tools/intervals-icu');
+    if (streams) {
+      const channels = await getActivityStreams(query.get('id'), INTERVALS_ICU_API_KEY);
+      return sendJson(res, 200, { streams: channels });
+    }
     const activities = await listActivities(INTERVALS_ICU_ATHLETE_ID, INTERVALS_ICU_API_KEY, afterMs, beforeMs);
     return sendJson(res, 200, { activities });
   } catch (error) {

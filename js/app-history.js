@@ -929,7 +929,7 @@
           <svg class="ic ic-lg"><use href="#i-activity"/></svg>
           <div>
             <div class="so-title">Authentic Session Summary</div>
-            <div class="so-text">Second-by-second trackpoint telemetry was not recorded for this activity. The metrics above are the authentic session summary from ${esc(record.source || 'the source file')}; peaks and charts that need 1 Hz data show --.</div>
+            <div class="so-text">This ${esc(record.source || 'imported')} summary has no second-by-second data for peaks or charts.${record.source === 'Intervals.icu' ? ' Sync this date again to check for a recording.' : ''}</div>
           </div>
         </div>`;
 

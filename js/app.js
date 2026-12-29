@@ -532,8 +532,10 @@ class VeloApp {
               ${this.rampTestConfig(w) ? '<span><b>Until your limit</b></span><span>Auto finish &amp; save</span>' : `<span><b>${w.durationMin}</b>m</span><span><b>${w.tss}</b> TSS</span><span>IF <b>${w.if}</b></span><span>peak <b>${Math.round(ftp * maxPct / 100)}</b>W</span>`}
             </div>
             <div class="btn-row btn-row-tight">
-              <button type="button" class="btn btn-sm btn-primary btn-ride-now" data-act="load" data-id="${VeloApp.esc(w.id)}">Ride</button>
-              ${custom ? `<button type="button" class="icon-btn icon-btn-danger btn-delete-workout" data-act="delete" data-id="${VeloApp.esc(w.id)}" title="Delete"><svg class="ic"><use href="#i-trash"/></svg></button>` : ''}
+              <button type="button" class="icon-btn btn-primary btn-ride-now" data-act="load" data-id="${VeloApp.esc(w.id)}" aria-label="Ride" title="Ride"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg></button>
+              <button type="button" class="icon-btn" data-act="export" data-id="${VeloApp.esc(w.id)}" aria-label="Export" title="Export as a Zwift workout (.zwo)"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg></button>
+              <button type="button" class="icon-btn" data-act="add-calendar" data-id="${VeloApp.esc(w.id)}" aria-label="Add to Calendar" title="Add to today's Intervals.icu calendar"><svg class="ic" aria-hidden="true"><use href="#i-calendar"/></svg></button>
+              ${custom ? `<button type="button" class="icon-btn icon-btn-danger btn-delete-workout" data-act="delete" data-id="${VeloApp.esc(w.id)}" aria-label="Delete" title="Delete workout"><svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg></button>` : ''}
             </div>
           </div>
         </article>`;
@@ -607,6 +609,55 @@ class VeloApp {
   loadWorkoutIntoCockpit(id) {
     const w = this.workoutLibrary.find(x => x.id === id);
     if (w) this.loadWorkoutObjectIntoCockpit(w);
+  }
+
+  workoutForZwo(workout) {
+    return this.rampTestConfig(workout) ? {
+      ...workout,
+      desc: "This ZWO contains the listed steps only. Apex Velo Lab's automatic ramp extension, stopping, and FTP scoring are not included."
+    } : workout;
+  }
+
+  exportWorkout(id) {
+    const workout = this.workoutLibrary.find(entry => entry.id === id);
+    if (!workout) return;
+    const stem = String(workout.title || '').replace(/[^a-z0-9]+/gi, '_').replace(/^_+|_+$/g, '').slice(0, 72);
+    const exported = this.workoutForZwo(workout);
+    try {
+      this.downloadFile(`apex_velo_${stem || 'workout'}.zwo`, VeloExport.buildZwo(exported), 'application/xml');
+      if (exported !== workout) this.showToast(exported.desc, 'info');
+    } catch (error) {
+      this.showToast(error.message || 'Could not export the workout.', 'error');
+    }
+  }
+
+  async addWorkoutToIntervalsCalendar(id, button) {
+    const workout = this.workoutLibrary.find(entry => entry.id === id);
+    if (!workout || button.disabled) return;
+    if (window.__APEX_DEMO_MODE__) {
+      this.showToast('Calendar updates are unavailable in Demo mode.', 'info');
+      return;
+    }
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    try {
+      const exported = this.workoutForZwo(workout);
+      const date = VeloMetrics.localDateKey(new Date());
+      const response = await fetch('api/intervals-icu/calendar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ date, name: workout.title || 'Workout', zwo: VeloExport.buildZwo(exported) })
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.id) throw new Error(result?.error || 'Could not confirm the calendar update. Check Intervals.icu before retrying.');
+      this.showToast(exported === workout ? "Workout added to today's Intervals.icu calendar." :
+        "Ramp test added to today's Intervals.icu calendar as fixed steps.", 'success');
+    } catch (error) {
+      this.showToast(error.message || 'Could not add the workout to Intervals.icu.', 'error');
+    } finally {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+    }
   }
 
   // ------------------------------------------------------- speed / power --
@@ -2507,6 +2558,8 @@ class VeloApp {
       if (act) {
         e.stopPropagation();
         if (act.dataset.act === 'load') this.loadWorkoutIntoCockpit(act.dataset.id);
+        else if (act.dataset.act === 'export') this.exportWorkout(act.dataset.id);
+        else if (act.dataset.act === 'add-calendar') this.addWorkoutToIntervalsCalendar(act.dataset.id, act);
         else if (act.dataset.act === 'delete') this.deleteWorkout(act.dataset.id);
         else if (act.dataset.act === 'show-all') {
           const from = document.querySelectorAll('#workoutCardsContainer .workout-preset-card')[CATALOG_PHONE_ROWS];
