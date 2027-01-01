@@ -9,6 +9,7 @@ import { durationText, stageProfile, workoutName } from './native-ui.js';
 import { BAR_KG, barbellSvg } from './native-barbell.js';
 
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const say = (s) => (window.VeloMarkdown ? window.VeloMarkdown.line(s) : esc(s)); // AI text inside a card
 const icon = (id) => `<svg class="ic" aria-hidden="true"><use href="#${id}"/></svg>`;
 const KEYS = { lift: 'strength', ride: 'ride', run: 'run' };
 const NAMES = { lift: 'Lifting', ride: 'Riding', run: 'Running' };
@@ -487,7 +488,7 @@ export class MyTraining {
   }
 
   suggestion(s) {
-    return `<div class="av-tr-sg"><b>${esc(s.title)}</b>${s.reason ? `<p class="av-note">${esc(s.reason)}</p>` : ''}
+    return `<div class="av-tr-sg"><b>${esc(s.title)}</b>${s.reason ? `<p class="av-note">${say(s.reason)}</p>` : ''}
       <div class="btn-row">${s.type === 'end' ? '<button type="button" class="btn btn-primary btn-grow" data-tr="settings">Choose the next goal</button>' : `<button type="button" class="btn btn-primary btn-grow" data-tr="accept" data-id="${esc(s.key)}">Accept</button>`}<button type="button" class="btn btn-grow" data-tr="dismiss" data-id="${esc(s.key)}">No thanks</button></div>
       ${(s.evidence || []).length ? `<details class="tr-why"><summary>Why</summary><ul>${this.app.trainingEvidenceHtml(s.evidence)}</ul></details>` : ''}</div>`;
   }
@@ -509,7 +510,7 @@ export class MyTraining {
       : `${off > 0 ? 'A preview: planned again from what you do until then' : this.tally(week)}${info.light ? ' · a lighter week' : ''}`;
     return `<section class="card av-tr-weekc" id="trWeek"><div class="av-tr-head"><div><h3>${label}</h3><small>${meta}</small></div>
       <div class="av-tr-nav"><button type="button" class="btn" id="trPrev" data-tr="week" data-v="-1" aria-label="Previous week"${off <= lo ? ' disabled' : ''}>${icon('i-left')}</button><button type="button" class="btn" id="trNext" data-tr="week" data-v="1" aria-label="Next week"${off >= hi ? ' disabled' : ''}>${icon('i-right')}</button></div></div>
-      <div class="tr-week">${days}</div>${app.trainingRemovedHtml(week)}${Math.abs(off) > 1 ? '<button type="button" class="btn av-tr-back" data-tr="week" data-v="0">Back to this week</button>' : ''}</section>`;
+      <div class="tr-week">${days}</div>${Math.abs(off) > 1 ? '<button type="button" class="btn av-tr-back" data-tr="week" data-v="0">Back to this week</button>' : ''}</section>`;
   }
 
   // ------------------------------------------------------------------------------------------- tiredness and goals --
