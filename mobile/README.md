@@ -247,11 +247,11 @@ Android back closes a sheet, then goes back a page, then to the tab's first scre
   Stand, restart, power smoothing, ERG response, audio, devices, simulator and rider.
 - **Coach** is the AI coach chat.
   - Above the chat, one line says what today is, when there is something: the session from your plan or the workout
-    the coach built today, with **Ride**; the ride under way (**Back to ride**); or today's ride (**Details**).
+    the coach built today, with **Load**; the ride under way (**Back to ride**); or today's ride (**Details**).
   - The chat: pick **Ask** (questions about your riding), **Workout** (one session to ride) or **Plan** (a 4-12
     week plan) above the message box and type in your own words; lengths, weeks and days off you name set the
     options, and the gear beside the switch has the rest, the AI engine included. Answers, workout cards
-    (**Ride now** opens the ride screen, *Save*, *Change it*, *Another one*) and plan cards all stay in one
+    (**Load into cockpit** opens Ride with it ready to start, *Save*, *Change it*, *Another one*) and plan cards all stay in one
     conversation, and each turn sees the chat so far (*Make it a workout* under an answer builds the session it
     describes). An empty chat shows examples for the picked mode. A ride's **Discuss with the coach** opens it
     too. It keeps your conversation.
@@ -304,6 +304,7 @@ The browser test pairs the trainer through the in-app chooser and rides an ERG w
 | `src/native-home.js` | The home-screen widget's content, the app's own links (`apexvelo://open/...`) behind the widget and the icon shortcuts, and touch feedback (plugin `ApexHome`) |
 | `src/native-scene.js`, `src/native-scene-draw.js` | The landscape behind each page, what it shows of the rider's data, and the app's colours for the time of day (`docs/ANDROID-UX.md` 6.4) |
 | `src/native-barbell.js` | A lift's heaviest barbell set, drawn with its plates |
+| `src/native-activity.js` | The page of one activity: its figures in one card, a lift set by set, a ride's deeper analysis as a list (`docs/ANDROID-UX.md` 6.7) |
 | `src/native-training.js` | My Training drawn for the phone, and its sessions for Today, Train, the coach and the widget (`docs/ANDROID-UX.md` 6.5) |
 | `src/native-sport.js` | One reading of every activity for all screens: its sport, the figures that matter for it, week days, and the newest data of each source |
 | `src/native-icons.js` | Icons added to the desktop app's set |

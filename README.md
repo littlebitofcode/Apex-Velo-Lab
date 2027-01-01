@@ -61,6 +61,7 @@ No account, no cloud service, no subscription. Your rides stay in your browser a
 |---|---|
 | **Power meter** | Bluetooth power pedals/crank/hub (Cycling Power Service, e.g. Favero Assioma, Garmin Rally, Stages, 4iiii). Used as the true power source, with left/right balance where reported; PowerMatch trims the trainer to it |
 | **Fan control** | Wahoo KICKR HEADWIND (Bluetooth) |
+| **Gear display** | Wahoo KICKR BIKE (Bluetooth): your current gear on the PC and the phone while you ride |
 | **Phone remote** | A phone or tablet on the **same home Wi-Fi** as the PC (any modern browser; iPhone Safari works). Shows the ride and controls the workout from another room. On Windows, run `Enable-Phone-View.bat` once |
 | **AI coach** | Internet plus your own API key from Anthropic (Claude), OpenAI (ChatGPT) or Google (Gemini). Usage is billed by the provider. Without a key the offline coach is used |
 | **Strava API sync** | Internet, a Strava subscription and your own API application (see [setup](docs/LOCAL-SETUP.md#optional-connections)). File imports can be used without API credentials |
@@ -99,7 +100,7 @@ Everything here is optional. Without an API key the app builds workouts and trai
 - **One place for everything AI.** The **Coach** tab (on the phone, the **Train** tab opens on it) is a single chat. Above the message box, pick what you want - **Ask about my training**, **Create a ride**, **Create a Hevy workout** or **Plan my training** (the picked one shows a tick) - and type in your own words. Answers, workout cards and plan cards all land in the same thread, and each turn sees the conversation so far: press **Make it a workout** under an answer that describes a session, or say "make it shorter" after a workout. The Workouts tab's **Create with the coach**, a ride's **Discuss with the coach** and the phone's Train > Plan card all open this chat.
 - **Hevy workouts from the chat.** Ask for a gym session or a change to one ("push day, 45 minutes", "easier on the legs today"). The coach builds it from your plan, your real lifts and your recovery, and **Send to Hevy** saves it as a routine there. You can paste a plan of your own for it to work from.
 - **Your words set the options.** "60 min sweet spot" sets the length; "10 weeks, no rides on Friday" sets the plan's weeks and ride days. **Options** under that switch hold the goal (FTP, Longevity, VO2max or Balanced), length, focus and history look-back for a workout, or the weeks, ride days, long-ride day and weekly hours for a plan, and the period the coach reads for questions.
-- **AI workout creation.** The workout card shows the profile, how to ride it, the steps and why it was chosen: **Ride now**, **Save**, **Change it** or **Another one**. Targets are scaled to your current FTP and zones.
+- **AI workout creation.** The workout card shows the profile, how to ride it, the steps and why it was chosen: **Load into cockpit**, **Save**, **Change it** or **Another one**. Targets are scaled to your current FTP and zones.
 - **AI training programs.** The AI designs the phases, weekly load and key sessions (and can choose your weekly hours if you leave them blank); the app places them on your Calendar, keeps the load ramp safe, and re-checks the plan after every ride. The full plan sits beside the chat (on the phone, Train's **Plan** page); suggested changes only apply when you press **Apply**.
 - **Evidence-based.** The coach works as a sport scientist from a curated, graded evidence base (e.g. Rønnestad's 30/15s, Seiler's intensity distribution, tapering and strength-training meta-analyses). The AI may cite only those studies, and the offline engine follows the same findings. Each session and block shows **The science behind this**.
 - **Personalised from your own history.** The coach sees your fitness/fatigue/form, recent hours and intensity mix, power profile, recent interval diagnosis, power-to-heart-rate drift, new power bests, recovery data and strength sessions when imported. **History look-back** (7-90 days) controls how much is sent.
@@ -118,6 +119,7 @@ Everything here is optional. Without an API key the app builds workouts and trai
 ## Documentation
 
 - [Local setup, connections and troubleshooting](docs/LOCAL-SETUP.md)
+- [iPhone app](docs/IPHONE-APP.md) - analysis, coach, calendar, plan and history on your iPhone from anywhere, over Tailscale
 - [Full feature reference](docs/FEATURES.md) - cockpit, ERG behaviour, devices, coach, training blocks, Strava sync, phone view, analytics, formulas, architecture
 - [Privacy and local data](docs/PRIVACY.md)
 - [Android app (proof of concept)](mobile/README.md) - the cockpit as an APK: Bluetooth trainer control, workouts, on-phone storage and Strava, no PC needed
@@ -126,7 +128,7 @@ Everything here is optional. Without an API key the app builds workouts and trai
 
 ## Development
 
-`npm test` runs the Node checks with Node 24+. For browser checks: `npm install`, then `npm run test:storage`, `npm run test:browser` and `npm run test:suite`. `npm run check:share` scans the tracked files for secrets and private data before a release. See [development checks](docs/LOCAL-SETUP.md#development-checks) and [SQLite verification](docs/SQLITE-VERIFICATION.md).
+`npm test` runs the Node checks with Node 24+. For browser checks: `npm install`, then `npm run test:browser`, or `npm run test:all` for everything. `npm run check:share` scans the tracked files for secrets and private data before a release. See [development checks](docs/LOCAL-SETUP.md#development-checks) and [SQLite verification](docs/SQLITE-VERIFICATION.md).
 
 ## Licence
 

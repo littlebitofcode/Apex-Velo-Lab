@@ -42,10 +42,16 @@
   }
 
   /** A date string one day later ("2026-09-30" -> "2026-10-01"). */
+  const nextDays = new Map(); // asked for the same days over and over (60-day baselines for every day of a year)
   function nextDay(day) {
+    let next = nextDays.get(day);
+    if (next) return next;
     const d = new Date(day + 'T12:00:00Z');
     d.setUTCDate(d.getUTCDate() + 1);
-    return d.toISOString().slice(0, 10);
+    next = d.toISOString().slice(0, 10);
+    if (nextDays.size > 20000) nextDays.clear();
+    nextDays.set(day, next);
+    return next;
   }
 
   function addDays(day, n) {
@@ -396,6 +402,11 @@
   /** Values of `field` on the days in [from, to] (inclusive). */
   function inRange(map, from, to, field) {
     const out = [];
+    // A long range (all time, a year) holds far more days than there is data for: go through the data instead.
+    if ((Date.parse(to) - Date.parse(from)) / 86400000 > 100) {
+      for (const d of Object.keys(map).sort()) if (d >= from && d <= to && map[d][field] !== null && map[d][field] !== undefined) out.push(map[d][field]);
+      return out;
+    }
     for (let d = from; d <= to; d = nextDay(d)) { const r = map[d]; if (r && r[field] !== null && r[field] !== undefined) out.push(r[field]); }
     return out;
   }
@@ -423,11 +434,18 @@
    *  - Resting HR: today against your 30-day average; +5 bpm is a flag, +8 a strong one.
    *  - Sleep: under 6 h (or 1.5 h under your average) is a flag, under 5 h a strong one.
    * 0 flags = green, 1-2 = amber, 3+ = red. Needs 7 nights of HRV first.
+   * hrv, rhr and sleep also carry the normal range that goes with these limits (normalLow, normalHigh).
+   *
+   * Readings after 18:00 are filed to the coming night. Until that night arrives they are all its day has: such a day
+   * is not used while the day before has a real night, else an evening reading would pass for last night's HRV.
    */
   function readiness(days, today) {
     const map = byDay(days);
     let day = today;
-    if (!map[day] || (map[day].hrv === null && map[day].rhr === null && map[day].sleepH === null)) day = addDays(today, -1);
+    const has = (v) => v !== null && v !== undefined;
+    const night = (r) => !!r && (has(r.sleepH) || has(r.rhr) || (has(r.hrv) && r.hrvSrc !== 'day'));
+    if (!map[day] || (map[day].hrv === null && map[day].rhr === null && map[day].sleepH === null)
+      || (!night(map[day]) && night(map[addDays(today, -1)]))) day = addDays(today, -1);
     const rec = map[day];
     const b = baselines(days, day);
     const hrvNights = inRange(map, addDays(day, -60), day, 'hrv').length;
@@ -448,12 +466,16 @@
     }
     if (rec.rhr !== null && b.rhrMean !== null && b.rhrN >= 5) {
       const d = Math.round(rec.rhr - b.rhrMean);
-      base.rhr = { today: rec.rhr, base: Math.round(b.rhrMean), delta: d };
+      base.rhr = { today: rec.rhr, base: Math.round(b.rhrMean), delta: d, normalLow: Math.floor(b.rhrMean - 4.5) + 1, normalHigh: Math.ceil(b.rhrMean + 4.5) - 1 };
       if (d >= 8) { flags += 2; reasons.push(`Resting HR ${rec.rhr} bpm is ${d} above your ${Math.round(b.rhrMean)} bpm average`); }
       else if (d >= 5) { flags++; reasons.push(`Resting HR ${rec.rhr} bpm is ${d} above your ${Math.round(b.rhrMean)} bpm average`); }
     }
     if (rec.sleepH !== null) {
       base.sleep = { last: rec.sleepH, avg: b.sleepMean !== null ? round1(b.sleepMean) : null };
+      if (b.sleepMean !== null && b.sleepN >= 5) {
+        base.sleep.normalLow = round1(Math.max(6, b.sleepMean - 1.5));
+        base.sleep.normalHigh = round1(Math.max(7, b.sleepMean + 1.5));
+      }
       if (rec.sleepH < 5) { flags += 2; reasons.push(`Only ${fmtH(rec.sleepH)} of sleep`); }
       else if (rec.sleepH < 6 || (b.sleepMean !== null && b.sleepN >= 5 && rec.sleepH < b.sleepMean - 1.5)) { flags++; reasons.push(`Short sleep: ${fmtH(rec.sleepH)}${b.sleepMean !== null ? ` (average ${fmtH(b.sleepMean)})` : ''}`); }
     }
@@ -489,13 +511,27 @@
     return { rhr: r !== null ? Math.round(r) : null, hrv: h !== null ? Math.round(h) : null, sleepH: s !== null ? round1(s) : null };
   }
 
+  /**
+   * What the last `span` days hold: days with sleep, HRV and resting HR, and the newest day with any of them.
+   * A missing `today` is not counted as a gap: last night usually arrives during the morning.
+   */
+  function coverage(days, today, span = 56) {
+    const map = byDay(days);
+    const has = (r) => !!r && ['sleepH', 'hrv', 'rhr'].some(f => Number.isFinite(r[f]));
+    const last = has(map[today]) ? today : addDays(today, -1);
+    const from = addDays(last, -(span - 1));
+    const count = (f) => inRange(map, from, last, f).length;
+    const latest = (days || []).filter(r => has(r) && r.day <= today).reduce((a, r) => (!a || r.day > a.day ? r : a), null);
+    return { from, to: last, span, sleep: count('sleepH'), hrv: count('hrv'), rhr: count('rhr'), latest };
+  }
+
   function fmtH(h) {
     if (h === null || h === undefined || !Number.isFinite(h)) return '--';
     const m = Math.round(h * 60);
     return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}`;
   }
 
-  const VeloHealth = { parsePayload, merge, summarizeDay, fitNight, fitSummary, daily, sleepSegments, compact, readiness, dayFlags, periodAverages, baselines, emptyStore, fmtH, addDays, MIN_NIGHTS };
+  const VeloHealth = { parsePayload, merge, summarizeDay, fitNight, fitSummary, daily, sleepSegments, compact, readiness, dayFlags, periodAverages, coverage, baselines, emptyStore, fmtH, addDays, MIN_NIGHTS };
   if (typeof module !== 'undefined' && module.exports) module.exports = VeloHealth;
   if (root) root.VeloHealth = VeloHealth;
 })(typeof window !== 'undefined' ? window : null);

@@ -197,7 +197,7 @@ class VeloAiCoach {
   // ---------------------------------------------------------------- context --
   getPhysiologicalContext(targetFocus = 'auto', durationMin = 45, goal = 'ftp', notes = '', lookbackDays = this.lookbackDays) {
     const profile = this.app.activeProfile || { name: 'Rider', ftp: 185, weightKg: 75, maxHr: 175 };
-    const all = this.app.completedWorkouts || [];
+    const all = this.app.countedWorkouts ? this.app.countedWorkouts() : this.app.completedWorkouts || [];
     // Strength sessions add fatigue (per the app's toggle) but are not rides.
     const pmc = this.app.analytics.calculatePmcHistory(all, 0, this.app.pmcOpts ? this.app.pmcOpts() : {});
     const workouts = all.filter(w => VeloMetrics.isCycling(w));
@@ -508,7 +508,7 @@ class VeloAiCoach {
   insightAdvice(ctx, focus) {
     const ins = ctx.insight || {};
     const out = [];
-    const faded = ins.lastHard && ins.lastHard.diag.some(l => /faded|under target|drift/.test(l));
+    const faded = ins.lastHard && ins.lastHard.diag.some(l => /faded|under target|heart rate rose/.test(l));
     if (faded && ['vo2max', 'threshold', 'sweetspot'].includes(focus)) out.push('You faded towards the end of your last hard ride. Start steadily and eat before you run low on energy.');
     const d = ins.drift || [];
     if (d.length >= 2) {
@@ -589,7 +589,7 @@ PERFORMANCE MANAGEMENT (Banister model):
 - Intensity mix (${ctx.lookbackDays} d, by ride IF): easy ${h.lowIntensityPct ?? 'n/a'}%, tempo/SweetSpot ${h.midIntensityPct ?? 'n/a'}%, threshold+ ${h.highIntensityPct ?? 'n/a'}%
 - Days since last hard ride (IF>=0.85): ${h.daysSinceHard ?? 'none on record'}; days since last ride >= 90 min: ${h.daysSinceLong ?? 'none on record'}
 - Power profile: ${h.profileType || 'n/a'}
-NON-CYCLING ACTIVITIES (from Strava, last ${ctx.lookbackDays} days, newest first; today is ${VeloMetrics.localDateKey(new Date())}):
+NON-CYCLING ACTIVITIES (gym, runs and other sports from Hevy and Strava, last ${ctx.lookbackDays} days, newest first; today is ${VeloMetrics.localDateKey(new Date())}):
 ${ctx.otherActivities && ctx.otherActivities.line ? ctx.otherActivities.line : '- None recorded.'}
 ${ctx.training ? `${ctx.training}\n` : ''}${ctx.readiness ? `DAILY READINESS (Apple Watch, vs the rider's own baselines): ${ctx.readiness.level.toUpperCase()} - ${ctx.readiness.label}.${ctx.readiness.hrv ? ` HRV 7-day ${ctx.readiness.hrv.avg7} ms (normal ${ctx.readiness.hrv.normalLow}-${ctx.readiness.hrv.normalHigh}).` : ''}${ctx.readiness.rhr ? ` Resting HR ${ctx.readiness.rhr.today} bpm (baseline ${ctx.readiness.rhr.base}).` : ''}${ctx.readiness.sleep ? ` Sleep ${ctx.readiness.sleep.last} h.` : ''}${ctx.readiness.reasons.length ? ' Flags: ' + ctx.readiness.reasons.join('; ') + '.' : ''} By default amber argues for endurance or shortened sets rather than a key session, and red for an easy Z1-Z2 spin. Say what the readings mean for today in fatigueStatus.
 ` : ''}${ctx.insight && ctx.insight.lines.length ? `RECENT RIDE INSIGHT (computed from recorded power and heart rate - use it, e.g. ease or re-pace a session type that faded, keep aerobic work steady while drift is high, build on new bests):

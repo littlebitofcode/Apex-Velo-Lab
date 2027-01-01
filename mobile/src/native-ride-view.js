@@ -21,7 +21,7 @@ const mmss = (s) => { s = Math.max(0, Math.round(s || 0)); const h = Math.floor(
 
 /**
  * Tiles, in the order they show: a label and where the value comes from (an element js/app.js updates). `sub` is
- * a second line. Values that already carry their unit (val3sPower = "263W") have none here. Power, target, the
+ * a second line; `only` hides a tile that is on while the ride has nothing for it (gears without a KICKR BIKE). Values that already carry their unit (val3sPower = "263W") have none here. Power, target, the
  * step countdown and elapsed time are always on the screen, so they are not tiles.
  */
 export const TILES = {
@@ -40,6 +40,7 @@ export const TILES = {
   tss: { label: 'TSS', src: 'valTss', sub: 'valTotalKj' },
   distance: { label: 'Distance', src: 'valDistance', unit: 'km' },
   speed: { label: 'Speed', src: 'valSpeed', unit: 'km/h' },
+  gear: { label: 'Gear', src: 'valGear', sub: 'valGearSub', only: (app) => !!(app && app.gearLabel && app.gearLabel()) },
   intensity: { label: 'Intensity', src: 'biasValueDisplay' },
   erg: { label: 'ERG', src: 'hudErgStatusPill' },
   source: { label: 'Power source', src: 'hudPowerSourceBadge' },
@@ -50,7 +51,7 @@ export const TILE_GROUPS = [
   ['Body', ['hr', 'cadence', 'lr', 'hrDrift']],
   ['Power', ['p1s', 'p3s', 'p30s', 'avg', 'np', 'wkg', 'wbal']],
   ['Ride totals', ['if', 'tss', 'distance', 'speed']],
-  ['Trainer', ['intensity', 'erg', 'source', 'powermatch']]
+  ['Trainer', ['gear', 'intensity', 'erg', 'source', 'powermatch']]
 ];
 /** Panels that can be switched off (the power hero, the clock and the controls are always there). */
 export const PANELS = { graph: 'Live graph', next: 'Next step', coach: 'Coach tips' };
@@ -82,7 +83,10 @@ export const QUICK = { intensity: 'Intensity − / +', length: 'Interval length 
 export const POWER_VIEWS = [[1, 'Now'], [3, '3 s'], [5, '5 s'], [10, '10 s']];
 
 export const ALL_ITEMS = [...Object.keys(PANELS).map((k) => 'panel:' + k), ...Object.keys(TILES).map((k) => 'tile:' + k), ...Object.keys(QUICK).map((k) => 'ctl:' + k)];
-export const DEFAULTS = { on: ['panel:graph', 'panel:next', 'tile:hr', 'tile:cadence'], lines: { power: true, target: true, hr: true, cadence: false }, zoom: 'all' };
+export const DEFAULTS = { on: ['panel:graph', 'panel:next', 'tile:hr', 'tile:cadence', 'tile:gear'], lines: { power: true, target: true, hr: true, cadence: false }, zoom: 'all' };
+
+/** Items added after riders had saved a layout: on until the rider switches them off, as a saved layout cannot know them. */
+const ADDED = ['tile:gear'];
 
 /**
  * Ride-screen layouts, one per rider profile, in localStorage (no secrets in it): which items are on, the graph's
@@ -98,6 +102,7 @@ export class RideLayouts {
     const l = this.all()[profileId] || {};
     const stored = Array.isArray(l.items) ? l.items : Array.isArray(l.simple) ? l.simple : null;
     const on = new Set(stored ? stored.filter((x) => x && x.on).map((x) => (x.id === 'panel:profile' ? 'panel:graph' : x.id)) : DEFAULTS.on);
+    if (stored) for (const id of ADDED) if (!stored.some((x) => x && x.id === id)) on.add(id);
     return {
       items: ALL_ITEMS.map((id) => ({ id, on: on.has(id) })),
       lines: { ...DEFAULTS.lines, ...(l.lines || {}) },
@@ -277,11 +282,14 @@ export class RideView {
   /** Shows the rider's items, sizes the screen for how many tiles are on, and marks the zoom. */
   applyLayout() {
     const l = this.layout();
+    const app = this.app;
+    const shown = (it) => { const t = it.id.startsWith('tile:') && TILES[it.id.slice(5)]; return it.on && !(t && t.only && !t.only(app)); };
     for (const it of l.items) {
       const n = this.simple.querySelector(`[data-av-item="${it.id}"]`);
-      if (n) n.hidden = !it.on;
+      if (n) n.hidden = !shown(it);
     }
-    const tiles = l.items.filter((it) => it.on && it.id.startsWith('tile:')).length;
+    this._hasGear = TILES.gear.only(app);
+    const tiles = l.items.filter((it) => shown(it) && it.id.startsWith('tile:')).length;
     this.simple.dataset.tiles = String(tiles);
     this.simple.dataset.cols = tiles === 3 || tiles > 4 ? '3' : '2';
     // A row of on-screen controls takes the room of three tiles, so the screen tightens up and still fits.
@@ -394,6 +402,7 @@ export class RideView {
       this.$('avRideErg').hidden = true;
       this.setText('avRidePower', hr ? String(hr) : '--');
       this.setText('avRideUnit', `bpm${zh.idx ? ` · ${zh.label} · ${zh.pct} % of max` : ''}`);
+      this.$('avRideUnit').dataset.short = 'bpm';
       [...hrz.children].forEach((n, k) => n.classList.toggle('on', k + 1 === zh.idx));
     } else {
       this.setText('avRideTarget', free ? 'Free ride · no target' : target ? `Target ${target} W${iv ? ` · ${Math.round(iv.pctFtp * (app.ergBiasMultiplier || 1))}% FTP` : ''}` : '');
@@ -402,6 +411,8 @@ export class RideView {
       if (note) { this.setText2(erg, note.text); if (erg.dataset.state !== note.state) erg.dataset.state = note.state; }
       this.setText('avRidePower', started || running ? String(power) : '--');
       this.setText('avRideUnit', `W${z && !free ? ' · ' + z.name : ''}`);
+      const unit = this.$('avRideUnit'), short = `W${z && !free ? ' · ' + z.short : ''}`;
+      if (unit && unit.dataset.short !== short) unit.dataset.short = short; // what a small sun has room for
     }
     // The harder the effort, the further the sun reaches: 0 at rest, 1 at 130 % of FTP.
     const effort = hrOnly ? .5 : started || running ? Math.max(0, Math.min(1, power / (((app.activeProfile && app.activeProfile.ftp) || 200) * 1.3))) : .2;
@@ -436,6 +447,7 @@ export class RideView {
     this.setText('avRideNext', nx ? `Next · ${nx.name} ${app.fmtTime(nx.duration)}` : ramp ? 'Next · another ramp step' : 'Last step · bring it home');
     this.setText('avRideNextSub', nx ? `${Math.round(F * nx.pctFtp / 100 * (app.ergBiasMultiplier || 1))} W · ${nx.pctFtp}% FTP` : '');
     this.setText('avRideCoach', this.text('valBiomechFeedback'));
+    if (TILES.gear.only(app) !== this._hasGear) this.applyLayout(); // the bike's first gear, or the bike went away
     for (const n of this.simple.querySelectorAll('.av-tile:not([hidden])')) this.fillTile(n);
     for (const n of this.doc.querySelectorAll('#avMetricsSheet [data-tile]')) this.setText2(n.querySelector('.av-mchip-val'), this.tileValue(n.dataset.tile).text);
     this.drawGraph(app, { ivs, i, remaining, elapsed, free, ftp: F });
@@ -470,14 +482,14 @@ export class RideView {
     return !fresh.pedals && !fresh.trainer && (Number(this.text('valHeartRate')) || 0) > 0;
   }
 
-  /** Live Pw:HR decoupling of this ride so far (js/velo-insight.js; it needs 20 steady minutes with HR). */
+  /** Live heart-rate drift so far (js/velo-insight.js): 20 steady minutes after the warm-up, or matching efforts of an interval ride. */
   hrDrift() {
     const app = this.app, I = this.win.VeloInsight;
     if (!app || !I || !Array.isArray(app.recordedSamples)) return '--';
     const now = Math.floor(Date.now() / 5000);
     if (this._driftAt === now) return this._drift;
     this._driftAt = now;
-    const d = I.decoupling(app.recordedSamples);
+    const d = I.hrDrift(app.recordedSamples);
     this._drift = d.status === 'ok' ? `${d.pct > 0 ? '+' : ''}${Number(d.pct).toFixed(1)}%` : d.status === 'no-hr' ? 'no HR' : d.status === 'too-short' ? 'after 20 min' : 'not steady';
     return this._drift;
   }

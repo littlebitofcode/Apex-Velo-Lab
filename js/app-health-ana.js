@@ -199,8 +199,7 @@
     },
 
     healthTimeAxis(range, extra = {}) {
-      const { INK, axis } = VeloApp.CHART;
-      return axis({ type: 'linear', min: range.x0, max: range.x1, ticks: { color: INK.muted, maxTicksLimit: 7, callback: (v) => new Date(v).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) }, ...extra });
+      return VeloApp.CHART.timeAxis({ min: range.x0, max: range.x1, ...extra });
     },
 
     /** Legend chips above a chart; each toggles every dataset of its metric. */
@@ -462,7 +461,7 @@
       const card = document.getElementById('anaCardRawHealth');
       const tilesBox = document.getElementById('rawHealthTiles');
       if (!card || !tilesBox) return;
-      if (!window.VeloStorage?.enabled || document.documentElement.classList.contains('apex-native') || window.__APEX_TEST_MODE__ || window.__APEX_DEMO_MODE__) {
+      if (!window.VeloStorage?.enabled || (document.documentElement.classList.contains('apex-native') && !document.documentElement.classList.contains('apex-companion')) || window.__APEX_TEST_MODE__ || window.__APEX_DEMO_MODE__) {
         card.hidden = true;
         return;
       }

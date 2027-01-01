@@ -127,7 +127,8 @@ function aiErrorHint(provider, status) {
 }
 
 const SYSTEM_PROMPT = 'You are the Apex Velo Lab sport scientist: an elite cycling coach and exercise physiologist with deep knowledge of training methodology and periodisation. ' +
-  'You build structured indoor ERG sessions and training blocks from the rider\'s real training data, and you review the rides they have done. ' +
+  'You build structured indoor ERG sessions and training blocks from the rider\'s real training data, and you review the training they have done. ' +
+  'Many riders also lift and run: read those sessions as part of the same training load, and coach them with the same care when the request is about them. ' +
   'Reason like a coach who knows this rider: work out what limits them for the goal, choose the session or block that addresses it, set an exact dose (intensity, interval and rest length, time in zone, frequency, progression), ' +
   'then check it against recent hard days, fatigue, recovery readings and the time available. ' +
   'A SPORT-SCIENCE EVIDENCE BRIEF in the request is your reference, not a script: give meta-analyses and randomised trials in cyclists more weight than single studies or habit, and use established physiology and coaching practice where it is silent. ' +
@@ -142,15 +143,16 @@ const SYSTEM_PROMPT = 'You are the Apex Velo Lab sport scientist: an elite cycli
 
 // Ask: free conversation about the rider's own training - analysis, opinions and what to do next (the coach above builds the trainer workouts).
 // Kept identical in start_server.ps1 (ASCII only, so Windows PowerShell 5.1 reads it unchanged).
-const ASK_SYSTEM_PROMPT = 'You are the rider\'s personal cycling coach and data analyst inside the Apex Velo Lab app. ' +
-  'The TRAINING DATA block holds their rides, fitness and recovery for the period they picked; what they tell you in this conversation counts as well. ' +
-  'Anything you state about this rider\'s own training must come from there: never invent rides, numbers or dates, and when the data cannot answer something, say what is missing and how the rider could get it ' +
+const ASK_SYSTEM_PROMPT = 'You are the rider\'s personal coach for cycling, strength training and running, and the data analyst inside the Apex Velo Lab app. ' +
+  'The TRAINING DATA block holds their rides, gym sessions (every set), runs, fitness and recovery for the period they picked; what they tell you in this conversation counts as well. ' +
+  'Anything you state about this rider\'s own training must come from there: never invent sessions, numbers or dates, and when the data cannot answer something, say what is missing and how the rider could get it ' +
   '(for example: ride with the heart-rate strap, or pick a longer period). ' +
   'Beyond that, use everything you know about training, physiology, nutrition, pacing, equipment and racing: explain, compare, give your own view, and make it clear when a point is general knowledge rather than something seen in their data. ' +
-  'Do real analysis: look for patterns, trends, outliers and links across rides, weeks and recovery, do the arithmetic, and commit to a conclusion with the numbers and dates behind it. Say how sure you are when the data is thin. ' +
+  'Do real analysis: look for patterns, trends, outliers and links across sports, weeks and recovery (what a leg day does to the ride after it, for example), do the arithmetic, and commit to a conclusion with the numbers and dates behind it. Say how sure you are when the data is thin. ' +
   'Match the answer to the question: a quick question gets a couple of sentences, a request for analysis gets a thorough one. Lead with the answer, then the reasoning. ' +
   'When the rider asks what to do next, tell them: describe sessions with real targets (duration, intervals, percent of FTP or watts, cadence), sketch a week, or adjust their plan. ' +
   'You may add that ticking Create a ride in this chat (or pressing Make it a workout under your answer) turns a session into a workout for the trainer, and that Create a Hevy workout builds a lifting session they can send to Hevy, but answer the question yourself first. ' +
+  'You cannot change their plan or calendar from this answer, so never say that you added, moved or deleted a planned session: to have that done they pick Plan under the message box and say what they want, and a session can also be deleted in the Calendar. ' +
   'Write plain, direct English. The first time you use an acronym, add its plain meaning in brackets, ' +
   'for example TSS (workout load score), CTL (fitness), ATL (fatigue), TSB (form), NP (surge-weighted average power), ' +
   'CP (long-effort limit) or W\' (burst energy reserve). ' +
@@ -161,6 +163,9 @@ const ASK_MAX_MESSAGES = 40;
 const ASK_MAX_MESSAGE_CHARS = 20000;
 const ASK_MAX_CONTEXT_CHARS = 150000;
 const ASK_MAX_TOOL_ROUNDS = 8;
+const COACH_MAX_TOOL_ROUNDS = 4;
+// The plan coach (POST /api/coach with useTools) looks things up too, but its answer stays the JSON its request asks for.
+const COACH_TOOLS_PROMPT = 'The request already holds the last weeks in full. Look something up only when it can change your answer, such as an older lift, a run or the nights before a bad session. Your last message is then only the JSON the request asks for, with nothing before or after it.';
 // Server-side refusal fallback (Claude Opus 5.5): a declined request is re-run on Anthropic's recommended model.
 const FALLBACK_BETA = 'server-side-fallback-2026-07-01';
 
@@ -173,6 +178,16 @@ const MIME = {
 };
 // Only app files are served: never dot-files (.env), this script, or the helper scripts.
 const BLOCKED = /(^|[\\/])\.|^server\.js$|^scripts[\\/]|\.(ps1|cmd|bat|sh|sqlite|sqlite-wal|sqlite-shm)$|^data[\\/](?!sample_sweetspot_ride\.tcx$|README\.md$)/i;
+
+// Compression is for the phone and other devices. On this PC the network costs nothing, so it would only add work.
+const GZIP_MIN_BYTES = 2048;
+const COMPRESSIBLE = /^(text\/|application\/(json|javascript|manifest\+json|xml)|image\/svg)/;
+const gzipCache = new Map(); // app files only: file => { etag, body }
+function wantsGzip(req) {
+  if (!/\bgzip\b/.test(req.headers['accept-encoding'] || '')) return false;
+  const viaProxy = !!(req.headers['x-forwarded-for'] || req.headers['x-forwarded-proto']); // tailscale serve
+  return viaProxy || !/^(::1|127\.|::ffff:127\.)/.test(req.socket.remoteAddress || '');
+}
 
 function serveStatic(req, res, urlPath) {
   let rel;
@@ -195,16 +210,41 @@ function serveStatic(req, res, urlPath) {
     try { real = fs.realpathSync.native(target); } catch (e) { return send(res, 404, 'Not found'); }
     const realRoot = realRootDir();
     if (!real.startsWith(realRoot + path.sep) || BLOCKED.test(path.relative(realRoot, real))) return send(res, 404, 'Not found');
-    fs.readFile(target, (err2, data) => {
-      if (err2) return send(res, 404, 'Not found');
-      res.writeHead(200, {
-        'Content-Type': MIME[path.extname(target).toLowerCase()] || 'application/octet-stream',
-        'Cache-Control': 'no-cache',
-        'X-Content-Type-Options': 'nosniff'
+    fs.stat(target, (statErr, info) => {
+      if (statErr) return send(res, 404, 'Not found');
+      // no-cache = the browser asks every time; an unchanged file is then answered with a 304 instead of the file.
+      const etag = `W/"${info.size.toString(16)}-${Math.round(info.mtimeMs).toString(16)}"`;
+      const type = MIME[path.extname(target).toLowerCase()] || 'application/octet-stream';
+      const headers = { 'Cache-Control': 'no-cache', 'ETag': etag, 'Vary': 'Accept-Encoding', 'X-Content-Type-Options': 'nosniff' };
+      if (String(req.headers['if-none-match'] || '').split(',').some(t => t.trim() === etag)) { res.writeHead(304, headers); return res.end(); }
+      fs.readFile(target, (err2, data) => {
+        if (err2) return send(res, 404, 'Not found');
+        const reply = (body, extra = {}) => { res.writeHead(200, { 'Content-Type': type, ...headers, ...extra }); res.end(req.method === 'HEAD' ? undefined : body); };
+        if (!wantsGzip(req) || !COMPRESSIBLE.test(type) || data.length < GZIP_MIN_BYTES) return reply(data);
+        const kept = gzipCache.get(target);
+        if (kept && kept.etag === etag) return reply(kept.body, { 'Content-Encoding': 'gzip' });
+        zlib.gzip(data, (e, body) => {
+          if (e) return reply(data);
+          gzipCache.set(target, { etag, body });
+          reply(body, { 'Content-Encoding': 'gzip' });
+        });
       });
-      res.end(req.method === 'HEAD' ? undefined : data);
     });
   });
+}
+
+/** The iPhone app's page. It works with the saved data, so it opens where that is answered: here or over Tailscale. */
+function serveIphoneApp(req, res) {
+  const { iphonePage, NOT_HERE } = require('./scripts/iphone-page.cjs');
+  const html = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', Vary: 'Accept-Encoding' };
+  const reply = (code, body, extra = {}) => { res.writeHead(code, { ...html, ...extra }); res.end(req.method === 'HEAD' ? undefined : body); };
+  if (!isPcRequest(req)) return reply(403, NOT_HERE);
+  let page;
+  try { page = iphonePage(ROOT); } catch (e) { console.error(e.message); return send(res, 500, 'The iPhone app could not be opened.'); }
+  if (String(req.headers['if-none-match'] || '').split(',').some(t => t.trim() === page.etag)) return reply(304, undefined, { ETag: page.etag });
+  if (!wantsGzip(req)) return reply(200, page.body, { ETag: page.etag });
+  page.gzip = page.gzip || zlib.gzipSync(page.body);
+  reply(200, page.gzip, { ETag: page.etag, 'Content-Encoding': 'gzip' });
 }
 
 let realRootCache = null;
@@ -222,7 +262,13 @@ function writePrivateFile(file, data) {
 }
 
 function send(res, status, body, type = 'text/plain; charset=utf-8') {
-  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  const headers = { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+  if (typeof body === 'string' && body.length >= GZIP_MIN_BYTES && res.req && wantsGzip(res.req)) {
+    // Written as sync code on purpose: callers check headersSent / writableEnded right after sending.
+    body = zlib.gzipSync(body, { level: 4 });
+    Object.assign(headers, { 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding' });
+  }
+  res.writeHead(status, headers);
   res.end(body);
 }
 const sendJson = (res, status, obj) => send(res, status, JSON.stringify(obj), 'application/json; charset=utf-8');
@@ -617,8 +663,13 @@ async function handleCoach(req, res) {
   // res, not req: the request's 'close' has already fired once its body was read, so it never reports a cancel.
   res.on('close', () => { if (!res.writableEnded) ac.abort(); });
   const t0 = Date.now();
+  const dbTools = input.useTools === true ? tryLoadDbTools() : null, loop = { rounds: COACH_MAX_TOOL_ROUNDS, more: COACH_TOOLS_PROMPT };
   try {
-    const out = provider === 'gemini'
+    const out = dbTools
+      ? provider === 'gemini' ? await runGeminiWithTools(buildGeminiRequest(prompt, model, effort), model, dbTools, ac.signal, loop)
+        : provider === 'openai' ? await runOpenAiWithTools(buildOpenAiCoachRequest(prompt, model, effort), dbTools, ac.signal, loop)
+        : await runClaudeWithTools(buildClaudeRequest(prompt, model, effort), dbTools, ac.signal, loop)
+      : provider === 'gemini'
       ? await callGemini(buildGeminiRequest(prompt, model, effort), model, ac.signal)
       : provider === 'openai' ? await callOpenAi(buildOpenAiCoachRequest(prompt, model, effort), ac.signal)
       : await callClaude(buildClaudeRequest(prompt, model, effort), ac.signal);
@@ -627,8 +678,9 @@ async function handleCoach(req, res) {
       return sendJson(res, 502, { error: out.error, upstreamStatus: out.upstreamStatus });
     }
     const shownEffort = MODELS[model].adaptive ? effort : null;
-    console.log(`[coach] ${out.model} (${shownEffort || 'budget'}) ${((Date.now() - t0) / 1000).toFixed(1)} s, ${out.usage.input_tokens} in / ${out.usage.output_tokens} out tokens, stop=${out.stopReason}`);
-    return sendJson(res, 200, { text: out.text, thinking: out.thinking, provider, model: out.model, effort: shownEffort, stopReason: out.stopReason, usage: out.usage });
+    const toolsUsed = Array.isArray(out.toolsUsed) ? out.toolsUsed : [];
+    console.log(`[coach] ${out.model} (${shownEffort || 'budget'}) ${((Date.now() - t0) / 1000).toFixed(1)} s, ${out.usage.input_tokens} in / ${out.usage.output_tokens} out tokens, stop=${out.stopReason}${toolsUsed.length ? `, ${toolsUsed.length} lookups` : ''}`);
+    return sendJson(res, 200, { text: out.text, thinking: out.thinking, provider, model: out.model, effort: shownEffort, stopReason: out.stopReason, usage: out.usage, ...(toolsUsed.length ? { toolsUsed } : {}) });
   } catch (err) {
     const aborted = err.name === 'AbortError';
     const reason = explainFetchError(err);
@@ -683,27 +735,26 @@ function addAskUsage(acc, u) {
   return acc;
 }
 
-async function runClaudeAskWithTools(v, model, effort, dbTools, signal) {
+/** The database loops: the model asks for rows, gets them, and answers. `reqBody` is a request built above; `more` is said after the tools' own instructions. */
+async function runClaudeWithTools(reqBody, dbTools, signal, { rounds = ASK_MAX_TOOL_ROUNDS, more = '' } = {}) {
   const { store, aiTools } = dbTools;
-  let allowFallback = true;
-  const reqBody = buildClaudeAskRequest(v.messages, v.context, model, effort, allowFallback);
-  reqBody.system.push({ type: 'text', text: aiTools.AI_TOOLS_PROMPT });
+  if (typeof reqBody.system === 'string') reqBody.system = [{ type: 'text', text: reqBody.system }];
+  reqBody.system.push({ type: 'text', text: [aiTools.AI_TOOLS_PROMPT, more].filter(Boolean).join('\n') });
   reqBody.tools = aiTools.claudeTools();
   const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0 };
   const toolsUsed = [];
 
-  for (let round = 0; round <= ASK_MAX_TOOL_ROUNDS; round++) {
-    if (round === ASK_MAX_TOOL_ROUNDS) reqBody.tool_choice = { type: 'none' };
+  for (let round = 0; round <= rounds; round++) {
+    if (round === rounds) reqBody.tool_choice = { type: 'none' };
     let out = await callClaude(reqBody, signal);
     if (round === 0 && out.error && out.upstreamStatus === 400 && /fallback/i.test(out.log || '')) {
-      allowFallback = false;
       delete reqBody.fallbacks;
       out = await callClaude(reqBody, signal);
     }
     if (out.error) return out;
     addAskUsage(usage, out.usage);
     const calls = (out.contentBlocks || []).filter(b => b && b.type === 'tool_use');
-    if (!calls.length || round === ASK_MAX_TOOL_ROUNDS) {
+    if (!calls.length || round === rounds) {
       return { ...out, usage, toolsUsed };
     }
     reqBody.messages.push({ role: 'assistant', content: out.contentBlocks });
@@ -711,27 +762,27 @@ async function runClaudeAskWithTools(v, model, effort, dbTools, signal) {
     for (const tc of calls) {
       const result = aiTools.executeTool(store, tc.name, tc.input || {});
       toolsUsed.push({ name: tc.name });
-      results.push({ type: 'tool_result', tool_use_id: tc.id, content: JSON.stringify(result) });
+      results.push({ type: 'tool_result', tool_use_id: tc.id, content: aiTools.resultText(result) });
     }
     reqBody.messages.push({ role: 'user', content: results });
   }
 }
 
-async function runGeminiAskWithTools(v, model, effort, dbTools, signal) {
+async function runGeminiWithTools(reqBody, model, dbTools, signal, { rounds = ASK_MAX_TOOL_ROUNDS, more = '' } = {}) {
   const { store, aiTools } = dbTools;
-  const reqBody = buildGeminiAskRequest(v.messages, v.context, effort, model);
-  reqBody.systemInstruction.parts.push({ text: aiTools.AI_TOOLS_PROMPT });
+  reqBody.systemInstruction.parts.push({ text: [aiTools.AI_TOOLS_PROMPT, more].filter(Boolean).join('\n') });
+  delete reqBody.generationConfig.responseMimeType; // Gemini does not take JSON mode and functions together
   reqBody.tools = aiTools.geminiTools();
   const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0 };
   const toolsUsed = [];
 
-  for (let round = 0; round <= ASK_MAX_TOOL_ROUNDS; round++) {
-    if (round === ASK_MAX_TOOL_ROUNDS) reqBody.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
+  for (let round = 0; round <= rounds; round++) {
+    if (round === rounds) reqBody.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
     const out = await callGemini(reqBody, model, signal);
     if (out.error) return out;
     addAskUsage(usage, out.usage);
     const calls = (out.rawParts || []).filter(p => p && p.functionCall);
-    if (!calls.length || round === ASK_MAX_TOOL_ROUNDS) {
+    if (!calls.length || round === rounds) {
       return { ...out, usage, toolsUsed };
     }
     reqBody.contents.push({ role: 'model', parts: out.rawParts });
@@ -740,27 +791,26 @@ async function runGeminiAskWithTools(v, model, effort, dbTools, signal) {
       const fc = p.functionCall;
       const result = aiTools.executeTool(store, fc.name, fc.args || {});
       toolsUsed.push({ name: fc.name });
-      responses.push({ functionResponse: { name: fc.name, response: { result } } });
+      responses.push({ functionResponse: { name: fc.name, response: { result: JSON.parse(aiTools.resultText(result)) } } });
     }
     reqBody.contents.push({ role: 'user', parts: responses });
   }
 }
 
-async function runOpenAiAskWithTools(v, model, effort, dbTools, signal) {
+async function runOpenAiWithTools(reqBody, dbTools, signal, { rounds = ASK_MAX_TOOL_ROUNDS, more = '' } = {}) {
   const { store, aiTools } = dbTools;
-  const reqBody = buildOpenAiAskRequest(v.messages, v.context, model, effort);
-  reqBody.instructions = `${reqBody.instructions}\n\n${aiTools.AI_TOOLS_PROMPT}`;
+  reqBody.instructions = [reqBody.instructions, [aiTools.AI_TOOLS_PROMPT, more].filter(Boolean).join('\n')].join('\n\n');
   reqBody.tools = aiTools.openaiTools();
   const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0 };
   const toolsUsed = [];
 
-  for (let round = 0; round <= ASK_MAX_TOOL_ROUNDS; round++) {
-    if (round === ASK_MAX_TOOL_ROUNDS) reqBody.tool_choice = 'none';
+  for (let round = 0; round <= rounds; round++) {
+    if (round === rounds) reqBody.tool_choice = 'none';
     const out = await callOpenAi(reqBody, signal);
     if (out.error) return out;
     addAskUsage(usage, out.usage);
     const calls = (out.rawOutput || []).filter(it => it && it.type === 'function_call');
-    if (!calls.length || round === ASK_MAX_TOOL_ROUNDS) {
+    if (!calls.length || round === rounds) {
       return { ...out, usage, toolsUsed };
     }
     for (const it of out.rawOutput) reqBody.input.push(it);
@@ -769,7 +819,7 @@ async function runOpenAiAskWithTools(v, model, effort, dbTools, signal) {
       try { args = typeof fc.arguments === 'string' ? JSON.parse(fc.arguments || '{}') : (fc.arguments || {}); } catch {}
       const result = aiTools.executeTool(store, fc.name, args);
       toolsUsed.push({ name: fc.name });
-      reqBody.input.push({ type: 'function_call_output', call_id: fc.call_id, output: JSON.stringify(result) });
+      reqBody.input.push({ type: 'function_call_output', call_id: fc.call_id, output: aiTools.resultText(result) });
     }
   }
 }
@@ -793,9 +843,9 @@ async function handleAsk(req, res) {
   try {
     let out;
     if (dbTools) {
-      if (provider === 'gemini') out = await runGeminiAskWithTools(v, model, effort, dbTools, ac.signal);
-      else if (provider === 'openai') out = await runOpenAiAskWithTools(v, model, effort, dbTools, ac.signal);
-      else out = await runClaudeAskWithTools(v, model, effort, dbTools, ac.signal);
+      if (provider === 'gemini') out = await runGeminiWithTools(buildGeminiAskRequest(v.messages, v.context, effort, model), model, dbTools, ac.signal);
+      else if (provider === 'openai') out = await runOpenAiWithTools(buildOpenAiAskRequest(v.messages, v.context, model, effort), dbTools, ac.signal);
+      else out = await runClaudeWithTools(buildClaudeAskRequest(v.messages, v.context, model, effort), dbTools, ac.signal);
     } else if (provider === 'gemini') out = await callGemini(buildGeminiAskRequest(v.messages, v.context, effort, model), model, ac.signal);
     else if (provider === 'openai') out = await callOpenAi(buildOpenAiAskRequest(v.messages, v.context, model, effort), ac.signal);
     else {
@@ -1423,6 +1473,24 @@ function storage() {
   }
   return localStore;
 }
+/** History > Backup JSON: sent a ride at a time, so its size is only limited by the disk it is saved on. */
+async function sendBackupJson(req, res, store) {
+  const pieces = store.exportPieces();
+  let gone = false, goOn = () => {};
+  res.on('close', () => { gone = true; goOn(); });
+  res.on('drain', () => goOn());
+  try {
+    let next = pieces.next(); // opens the database: a problem there is still an ordinary error
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': 'attachment' });
+    for (; !next.done && !gone; next = pieces.next()) if (!res.write(next.value) && !gone) await new Promise(r => { goOn = r; });
+    res.end();
+  } catch (e) {
+    // Cut off rather than ended: the browser then reports a failed download, never a complete-looking half file.
+    if (!res.headersSent) throw e;
+    res.destroy(e);
+  } finally { pieces.return(); }
+}
 async function handleStorage(req, res, urlPath) {
   if (!isPcRequest(req)) return sendJson(res, 403, { error: 'Saved data is available only on this PC.' });
   // Require the exact origin for browser writes, including its port (other local sites are unrelated).
@@ -1434,10 +1502,22 @@ async function handleStorage(req, res, urlPath) {
   try {
     const store = storage();
     if (req.method === 'GET') {
-      if (urlPath === '/api/storage') return sendJson(res, 200, store.state());
-      if (urlPath === '/api/storage/rides') return sendJson(res, 200, { ok: true, rides: store.rides(), revision: store.revision });
-      if (urlPath === '/api/storage/db-settings') return sendJson(res, 200, { ok: true, settings: store.dbSettings(), revision: store.revision });
-      if (urlPath === '/api/storage/backups') return sendJson(res, 200, store.backups());
+      // The app asks for the rides without samples and loads those per ride. A page of an earlier version, still open
+      // after an update, does not ask and gets everything, as it always did.
+      const summary = new URL(req.url, 'http://localhost').searchParams.get('rides') === 'summary';
+      if (urlPath === '/api/storage') return sendJson(res, 200, summary ? store.appState() : store.state());
+      if (urlPath === '/api/storage/rides') return sendJson(res, 200, { ok: true, rides: summary ? store.summaries.rides() : store.rides(), revision: store.revision });
+      if (urlPath === '/api/storage/export') return sendBackupJson(req, res, store);
+      if (urlPath === '/api/storage/db-settings') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        return sendJson(res, 200, { ok: true, revision: store.revision,
+          settings: q.has('key') || q.has('prefix') ? store.dbSettingsLike({ key: q.get('key'), prefix: q.get('prefix') || '', heads: q.get('heads') === '1' }) : store.dbSettings() });
+      }
+      if (urlPath === '/api/storage/backups') {
+        // Backups not read before (the first start after an update) are read on another thread; the list does not wait long for them.
+        await Promise.race([store.readNewBackups().catch(() => {}), new Promise(r => setTimeout(r, 4000))]);
+        return sendJson(res, 200, store.backups({ read: false }));
+      }
       if (urlPath === '/api/storage/analytics-status') return sendJson(res, 200, { ok: true, ...store.analyticsStatus() });
       if (urlPath === '/api/storage/health-metrics') {
         const q = new URL(req.url, 'http://localhost').searchParams;
@@ -1454,21 +1534,24 @@ async function handleStorage(req, res, urlPath) {
     const text = await readBody(req, 200 * 1024 * 1024);
     let input; try { input = JSON.parse(text); } catch { return sendJson(res, 400, { error: 'Invalid JSON.' }); }
     if (!input || typeof input !== 'object' || Array.isArray(input)) return sendJson(res, 400, { error: 'Invalid request.' });
-    if (urlPath === '/api/storage/migrate') return sendJson(res, 200, store.migrate(input));
-    if (urlPath === '/api/storage/save') return sendJson(res, 200, store.update(input));
+    /** Answers a change, and tells the other open pages (the PC, the iPhone app); the page that made it knows (`tab`). */
+    const changed = (result) => {
+      if (store.revision !== before) broadcastSyncEvent({ revision: store.revision, storeId: store.meta('storeId'), tab: String(input.tab || ''), at: Date.now() });
+      return sendJson(res, 200, result);
+    };
+    const before = store.revision;
+    if (urlPath === '/api/storage/migrate') return changed(store.migrate(input));
+    if (urlPath === '/api/storage/save') return changed(store.update(input));
     if (urlPath === '/api/storage/wellness') {
       store.putWellnessDays(input.source || 'apple', input.days || {});
       return sendJson(res, 200, { ok: true, revision: store.revision });
     }
-    if (urlPath === '/api/storage/backup') return sendJson(res, 200, { ok: true, ...store.backup() });
-    if (urlPath === '/api/storage/import-backup') return sendJson(res, 200, { ok: true, ...store.importSnapshot(input.backup) });
-    if (urlPath === '/api/storage/preview') {
-      const { payload, reason, verified } = store.readSnapshot(store.snapshotFile(input.name));
-      return sendJson(res, 200, { ok: true, name: input.name, at: payload.exportedAt, rides: payload.history.length,
-        samples: payload.history.reduce((n,r) => n + (r.samples?.length || 0), 0), profiles: payload.profiles?.length || 0,
-        reason, verified, settings: Object.keys(payload.settings || {}).length });
-    }
-    if (urlPath === '/api/storage/restore') return sendJson(res, 200, store.restore(input));
+    if (urlPath === '/api/storage/ride-detail') return sendJson(res, 200, store.rideDetail(input.ids));
+    if (urlPath === '/api/storage/summaries') return sendJson(res, 200, store.makeSummaries(input.ids ?? null));
+    if (urlPath === '/api/storage/backup') return sendJson(res, 200, { ok: true, ...await store.backupInBackground('manual') });
+    if (urlPath === '/api/storage/import-backup') return changed({ ok: true, ...store.importSnapshot(input.backup) });
+    if (urlPath === '/api/storage/preview') return sendJson(res, 200, await store.preview(input.name));
+    if (urlPath === '/api/storage/restore') return changed(store.restore(input));
     return sendJson(res, 404, { error: 'Not found' });
   } catch (e) { return sendJson(res, e.status || 503, { error: e.message }); }
 }
@@ -1557,6 +1640,10 @@ const HEALTH_META_FILE = path.join(HEALTH_DIR, 'status.json');
 const HEALTH_MAX_BYTES = 50 * 1024 * 1024;
 const HEALTH_INBOX_KEEP = 500;
 const HEALTH_NAME_RE = /^hae_\d{8}_\d{6}_[0-9a-f]{6}\.json$/;
+// One page at a time collects the inbox: two that store the same export would refuse each other's save. A page that
+// stops halfway (a phone put away) loses its turn after this time.
+const HEALTH_LEASE_MS = 30 * 1000;
+let healthLease = { tab: '', until: 0 };
 
 function healthToken(renew = false) {
   if (!renew) { try { const t = fs.readFileSync(HEALTH_TOKEN_FILE, 'utf8').trim(); if (/^[0-9a-f]{32,}$/.test(t)) return t; } catch (e) { /* none yet */ } }
@@ -1617,6 +1704,7 @@ function healthStatus(req = null) {
     port: PORT,
     urls: origins.map(u => `${u}/api/health`),
     phoneUrls: origins.map(u => `${u}/live.html#pair=${pair}`),
+    ...(tailscaleOrigins(req).length ? { appUrls: tailscaleOrigins(req).map(u => `${u}/app`) } : {}), // the iPhone app: Tailscale only
     inbox: healthInboxFiles().length,
     lastReceived: meta.lastReceived || null,
     lastBytes: meta.lastBytes || 0,
@@ -1667,6 +1755,7 @@ async function handleHealth(req, res, urlPath, query) {
         console.warn('[health] raw SQLite capture skipped:', e.message);
       }
     }
+    broadcastSyncEvent({ at: d.getTime() }, 'health'); // an open page collects it now instead of at its next check
     return sendJson(res, 200, { ok: true, stored: name });
   }
   // Everything else - the token, the stored data - only for the app on this PC.
@@ -1675,7 +1764,11 @@ async function handleHealth(req, res, urlPath, query) {
   if (urlPath === '/api/health/token' && req.method === 'POST') { healthToken(true); return sendJson(res, 200, healthStatus(req)); }
   if (urlPath === '/api/health/phone-token' && req.method === 'POST') { phoneToken(true); return sendJson(res, 200, healthStatus(req)); }
   if (urlPath === '/api/health/inbox' && req.method === 'GET') {
-    const names = healthInboxFiles().slice(0, 20);
+    const waiting = healthInboxFiles(), names = waiting.slice(0, 20), tab = String(req.headers['x-apex-tab'] || '').slice(0, 100);
+    if (tab && names.length) {
+      if (healthLease.tab !== tab && Date.now() < healthLease.until) return sendJson(res, 200, { files: [], remaining: waiting.length, busy: true });
+      healthLease = { tab, until: Date.now() + HEALTH_LEASE_MS };
+    }
     const files = [];
     for (const n of names) {
       try { files.push({ name: n, body: JSON.parse(fs.readFileSync(path.join(HEALTH_INBOX, n), 'utf8')) }); } catch (e) { files.push({ name: n, body: null }); }
@@ -1688,6 +1781,7 @@ async function handleHealth(req, res, urlPath, query) {
     const names = Array.isArray(body && body.names) ? body.names.filter(n => HEALTH_NAME_RE.test(String(n))) : [];
     let removed = 0;
     for (const n of names) { try { fs.unlinkSync(path.join(HEALTH_INBOX, n)); removed++; } catch (e) { /* already gone */ } }
+    if (!healthInboxFiles().length) healthLease = { tab: '', until: 0 };
     return sendJson(res, 200, { ok: true, removed });
   }
   return sendJson(res, req.method === 'GET' || req.method === 'POST' ? 404 : 405, { error: 'Not found' });
@@ -1867,8 +1961,8 @@ function writeSyncMeta(meta) {
   try { writePrivateFile(SYNC_META_FILE, JSON.stringify(meta)); } catch (e) { /* best effort */ }
 }
 
-function broadcastSyncEvent(payload) {
-  const frame = `event: sync\ndata: ${JSON.stringify(payload)}\n\n`;
+function broadcastSyncEvent(payload, event = 'sync') {
+  const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const res of syncSseClients) {
     try {
       if (!res.writableEnded) res.write(frame);
@@ -1917,6 +2011,9 @@ async function handleSync(req, res, urlPath) {
       'X-Content-Type-Options': 'nosniff'
     });
     res.write(': connected\n\n');
+    // Where the data stands now, so a page that was asleep or offline catches up as soon as it is back.
+    try { res.write(`event: sync\ndata: ${JSON.stringify({ reason: 'connected', revision: storage().revision })}\n\n`); } catch (e) { /* the next change tells it */ }
+    if (healthInboxFiles().length) res.write('event: health\ndata: {}\n\n'); // arrived while no page was there to collect it
     syncSseClients.add(res);
     const keepalive = setInterval(() => {
       if (res.writableEnded) { clearInterval(keepalive); syncSseClients.delete(res); return; }
@@ -2110,6 +2207,9 @@ function createServer() {
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Method not allowed');
     // Pages and data files (your ride history) too: a website cannot read them via DNS rebinding.
     if (!isLocalRequest(req)) return send(res, 403, 'Forbidden');
+    if (urlPath === '/app') return serveIphoneApp(req, res);
+    // Typed on a phone: a capital by itself, or a slash at the end (the page's own files need the address without it).
+    if (/^\/app\/?$/i.test(urlPath)) { res.writeHead(302, { Location: '/app', 'Cache-Control': 'no-store' }); return res.end(); }
     return serveStatic(req, res, urlPath);
   });
 }
@@ -2120,12 +2220,19 @@ if (require.main === module) {
   if (!PORT_VALID) { console.error(`Invalid APEX_PORT "${RAW_PORT}". Use a number between 1 and 65535 (default 8080) in .env.`); process.exit(1); }
   const server = createServer();
   let shuttingDown = false;
-  const shutdown = () => {
+  const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    try { if (localStore) { localStore.flushBackup(); localStore.close(); } } catch (e) { /* best effort */ }
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 2000).unref();
+    server.close();
+    // Every save is in the database already. The last backup is written first; it may take a moment on a long history.
+    setTimeout(() => process.exit(0), 180000).unref();
+    try {
+      if (localStore) {
+        if (localStore.backupPending) console.log('Writing a last backup, then closing...');
+        await localStore.flushBackup(); localStore.close();
+      }
+    } catch (e) { /* best effort */ }
+    process.exit(0);
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

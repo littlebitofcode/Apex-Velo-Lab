@@ -42,7 +42,9 @@ export function matchRoute(pattern, route) {
 
 export class Shell {
   /** `getApp()` returns window.app (created after this module runs); `exit()` leaves the app (Android back at the Ride root). */
-  constructor({ doc = document, win = window, getApp = () => win.app, exit = () => {} } = {}) {
+  constructor({ doc = document, win = window, getApp = () => win.app, exit = () => {}, companion = false } = {}) {
+    /** The iPhone app (companion.js): everything but riding and pairing, which stay on the PC. */
+    this.companion = companion;
     this.doc = doc; this.win = win; this.getApp = getApp; this.exit = exit;
     this.tabs = {};
     for (const id of Object.keys(TAB_DEFAULTS)) this.tabs[id] = { id, ...TAB_DEFAULTS[id] };
@@ -72,7 +74,7 @@ export class Shell {
    *  parent      route (or (params) => route) Android back goes to; null makes it a root-level page
    *              (back goes to Ride). Default: the tab's root.
    *  actions     (params) => Node | Node[] for the top bar's right side (at most two 44 px buttons)
-   *  seg         [{ route, label }]: a segmented control under the top bar (sibling pages of one tab)
+   *  seg         [{ route, label }] or () => that: a segmented control under the top bar (sibling pages of one tab)
    *  fullscreen  true hides the top bar and the tab bar (ride screen, onboarding)
    *  onBack()    return true when it handled Android back itself (e.g. "End this ride?")
    *  tab         the tab it belongs to (default: the route's first segment)
@@ -308,10 +310,11 @@ export class Shell {
     const actions = page.actions ? page.actions(params) : null;
     if (actions) for (const n of [].concat(actions)) if (n) bar.querySelector('.av-actions').appendChild(n);
     if (TAB_IDS.some((id) => this.tabs[id].root === this.current.route)) bar.querySelector('.av-actions').appendChild(this.avatar());
-    this.seg.hidden = !page.seg;
+    const seg = (typeof page.seg === 'function' ? page.seg(params) : page.seg) || [];
+    this.seg.hidden = !seg.length;
     this.seg.innerHTML = '';
-    if (page.seg) {
-      for (const s of page.seg) {
+    if (seg.length) {
+      for (const s of seg) {
         const b = this.doc.createElement('button');
         b.type = 'button';
         b.textContent = s.label;
@@ -328,9 +331,9 @@ export class Shell {
   avatar() {
     const app = this.getApp();
     const name = ((app && app.activeProfile && app.activeProfile.name) || '').trim();
-    const b = this.button({ icon: 'i-user', label: 'Your profile, devices and settings', id: 'avProfileBtn', className: 'av-avatar', onClick: () => this.go('you') });
+    const b = this.button({ icon: 'i-user', label: this.companion ? 'Your profile and settings' : 'Your profile, devices and settings', id: 'avProfileBtn', className: 'av-avatar', onClick: () => this.go('you') });
     if (name) b.textContent = name.charAt(0).toUpperCase();
-    else if (!app) this.whenApp((a) => { const n = ((a && a.activeProfile && a.activeProfile.name) || '').trim(); if (n) b.textContent = n.charAt(0).toUpperCase(); });
+    else if (!app) this.whenApp(() => { const a = this.getApp(), n = ((a && a.activeProfile && a.activeProfile.name) || '').trim(); if (n) b.textContent = n.charAt(0).toUpperCase(); });
     return b;
   }
 
@@ -443,8 +446,8 @@ export function registerInterimPages(shell) {
  * routes), registers the interim pages and installs the chrome at DOMContentLoaded, after js/app.js has made
  * window.app. Returns the shell (window.ApexNative.shell).
  */
-export function installShell({ win = window, exit } = {}) {
-  const shell = new Shell({ doc: win.document, win, exit });
+export function installShell({ win = window, exit, companion = false } = {}) {
+  const shell = new Shell({ doc: win.document, win, exit, companion });
   registerInterimPages(shell);
   shell.mapView('cockpit', 'ride');
   win.addEventListener('DOMContentLoaded', () => {

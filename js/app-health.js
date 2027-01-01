@@ -20,6 +20,8 @@
       this.refreshHealthDerived();
       const on = (id, fn) => this.on(document.getElementById(id), 'click', fn);
       on('btnHealthRefresh', () => this.pullHealthInbox({ force: true, announce: true }).then(() => this.renderHealthSettings()));
+      on('btnHealthSync', () => this.syncHealthFromHistory());
+      on('btnHealthSyncSetup', () => this.openSettings && this.openSettings('health'));
       on('btnHealthCopyUrl', () => this.copyText(this._healthStatus && this._healthStatus.urls && this._healthStatus.urls[0], 'URL copied.'));
       on('btnHealthCopyToken', () => this.copyText(this._healthStatus && this._healthStatus.token, 'Token copied.'));
       on('btnHealthNewToken', async () => {
@@ -37,7 +39,7 @@
       on('anaReadinessChip', () => this.showReadinessDetail());
       if (window.__APEX_TEST_MODE__) return;
       setTimeout(() => this.pullHealthInbox().catch(() => {}), 1500);
-      const id = setInterval(() => this.pullHealthInbox().catch(() => {}), PULL_EVERY_MS);
+      const id = setInterval(() => this.healthArrived(0), PULL_EVERY_MS);
       this._disposers.push(() => clearInterval(id));
     },
 
@@ -130,19 +132,44 @@
       await VeloStorage.request('/wellness', { source: 'apple', days }).catch(() => {});
     },
 
-    /** Collects the payloads waiting on the server, stores them, then lets the server delete them. */
+    /**
+     * An export may be waiting on the PC (the server says so when one arrives, and when this page connects again).
+     * Collected once this page has loaded what others saved: a save on top of older data would be refused.
+     */
+    healthArrived(delay = 600) {
+      clearTimeout(this._healthTimer);
+      this._healthTimer = setTimeout(async () => {
+        const s = window.VeloStorage;
+        if (s?.enabled) {
+          if (s.conflict) return; // the page asks for a reload
+          if (this._liveSyncBusy || s.pending.length || (this._newerRevision || 0) > s.base) return this.healthArrived(1000);
+        }
+        const r = await this.pullHealthInbox().catch(() => null);
+        if (r && r.busy) this.healthArrived(5000);
+      }, delay);
+    },
+
+    /**
+     * Collects the payloads waiting on the server, stores them, then lets the server delete them. `busy`: another page
+     * (or an earlier check of this one) is doing that now.
+     */
     async pullHealthInbox({ force = false, announce = false } = {}) {
       if (window.__APEX_TEST_MODE__ && !force) return { ok: false };
       // The app also checks by itself. A check the rider asked for waits for that one instead of ending without an answer.
-      while (this._healthBusy) { if (!force) return { ok: false }; await new Promise(r => setTimeout(r, 50)); }
+      while (this._healthBusy) { if (!force) return { ok: false, busy: true }; await new Promise(r => setTimeout(r, 50)); }
       this._healthBusy = true;
-      let added = 0, files = 0;
-      const touched = new Set();
+      let added = 0, files = 0, busy = false;
+      const touched = new Set(), tab = window.VeloStorage?.tab;
       try {
         for (let round = 0; round < 50; round++) {
-          const r = await fetch('api/health/inbox', { cache: 'no-store' });
+          const r = await fetch('api/health/inbox', { cache: 'no-store', headers: tab ? { 'X-Apex-Tab': tab } : {} });
           if (!r.ok) throw Object.assign(new Error('inbox ' + r.status), { status: r.status });
           const j = await r.json();
+          if (j.busy) {
+            if (!force) { busy = true; break; }
+            await new Promise(wait => setTimeout(wait, 1000)); // the rider asked: wait for the other page to finish
+            continue;
+          }
           const list = Array.isArray(j.files) ? j.files : [];
           if (!list.length) break;
           const accepted = [];
@@ -169,7 +196,7 @@
         this._healthError = e.status === 404 || e.status === 405 ? 'Restart the app server (' + VeloApp.LAUNCHER + ') to enable Apple Health sync.'
           : e.status === 403 ? 'Apple Health data can only be read by the app on this PC.'
           : e.name === 'QuotaExceededError' ? 'Browser storage is full. Health exports are retained on the server; free space or export a backup before retrying.'
-          : e.message && !/^inbox /.test(e.message) ? e.message : 'Local server not reachable.';
+          : e.message && e.name !== 'TypeError' && !/^inbox /.test(e.message) ? e.message : 'Local server not reachable.';
       } finally {
         this._healthBusy = false;
       }
@@ -179,7 +206,7 @@
         if (this.scheduleAutoBackup) this.scheduleAutoBackup();
       }
       if (announce) this.showToast(this._healthError || (files ? `Apple Health: ${files} export${files === 1 ? '' : 's'}, ${added} new reading${added === 1 ? '' : 's'}.` : 'Apple Health: nothing new waiting.'), this._healthError ? 'warning' : 'info');
-      return { ok: !this._healthError, added, files };
+      return { ok: !this._healthError, added, files, busy };
     },
 
     /** Redraws the views that show recovery data. */
@@ -189,6 +216,62 @@
       if (this.activeTab === 'analytics' && this.refreshAnalytics) this.refreshAnalytics();
       if (this.activeTab === 'ai-coach' && this.updateAiCoachTelemetry) this.updateAiCoachTelemetry();
       if (this.refreshTraining) this.refreshTraining();
+      if (this.activeTab === 'history' && this.historyPanel === 'sync') this.renderHealthSyncCard().catch(() => {});
+    },
+
+    /**
+     * History > Import & Sync > Health & sleep: collects the exports waiting on the server now. The iPhone sends them
+     * by itself (nothing here can ask it to), so the card also shows when it last did and how complete the days are.
+     */
+    async syncHealthFromHistory() {
+      if (this._healthSyncBusy) return { ok: false };
+      if (window.__APEX_DEMO_MODE__) { this.showToast('Health sync is disabled in Demo mode.', 'info'); return { ok: false }; }
+      this._healthSyncBusy = true;
+      const btn = document.getElementById('btnHealthSync');
+      const progress = document.getElementById('healthSyncProgress');
+      const result = document.getElementById('healthSyncResult');
+      if (btn) { btn.disabled = true; btn.classList.add('is-loading'); }
+      if (progress) { progress.textContent = 'Collecting health and sleep data...'; progress.classList.add('is-busy'); }
+      if (result) result.textContent = '';
+      try {
+        const r = await this.pullHealthInbox({ force: true });
+        const n = (v, word) => `${v} ${word}${v === 1 ? '' : 's'}`;
+        const msg = !r.ok ? (this._healthError || 'Health sync failed.')
+          : r.files ? `Health sync complete: ${n(r.files, 'export')}, ${n(r.added, 'new reading')}.`
+            : 'Nothing new waiting from the iPhone.';
+        if (result) { result.textContent = msg; result.classList.toggle('sync-error', !r.ok); }
+        this.showToast(msg, !r.ok ? 'error' : r.files ? 'success' : 'info');
+        await this.renderHealthSyncCard();
+        return r;
+      } finally {
+        this._healthSyncBusy = false;
+        if (btn) { btn.disabled = false; btn.classList.remove('is-loading'); }
+        if (progress) { progress.textContent = ''; progress.classList.remove('is-busy'); }
+      }
+    },
+
+    async renderHealthSyncCard() {
+      const box = document.getElementById('healthSyncStatus');
+      if (!box) return;
+      const st = await this.fetchHealthStatus();
+      const c = VeloHealth.coverage(this.healthDays || [], localDay());
+      const kv = (k, v) => `<div><span>${esc(k)}</span><b>${v}</b></div>`;
+      const date = (day) => new Date(day + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+      const l = c.latest;
+      const values = l ? [
+        Number.isFinite(l.sleepH) ? `${VeloHealth.fmtH(l.sleepH)} sleep` : 'no sleep data',
+        Number.isFinite(l.hrv) ? `HRV ${l.hrv} ms` : 'no HRV',
+        Number.isFinite(l.rhr) ? `resting HR ${l.rhr} bpm` : 'no resting HR'
+      ].join(' &middot; ') : '';
+      const when = st && st.lastReceived ? new Date(st.lastReceived) : null;
+      const quiet = when && Date.now() - when.getTime() > 2 * 86400000;
+      box.innerHTML = [
+        kv('Last sent by iPhone', !st ? `<span class="sync-error">${esc(this._healthStatusError || 'Local server not reachable.')}</span>`
+          : !when ? 'never'
+            : esc(when.toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })) + (quiet ? ' <small class="sync-error">(check Health Auto Export on the iPhone)</small>' : '')),
+        kv('Latest day', l ? `${esc(date(l.day))} <small class="dim">${values}</small>` : 'none yet'),
+        kv(`Last ${c.span / 7} weeks`, `${c.sleep}/${c.span} nights of sleep <small class="dim">HRV ${c.hrv}/${c.span} &middot; resting HR ${c.rhr}/${c.span}</small>`)
+      ].join('');
     },
 
     readinessText(r) {

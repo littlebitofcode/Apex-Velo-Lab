@@ -92,7 +92,7 @@ class VeloStravaSync {
     const want = [];
     const consider = (a, rec) => {
       if (!a || !rec || !VeloStravaSync.hasMeasuredPower(a) || a.samples) return;
-      if ((Array.isArray(rec.samples) && rec.samples.length) || rec.streams === 'none') return;
+      if ((Array.isArray(rec.samples) && rec.samples.length) || VeloStravaSync.unloaded(rec) || rec.streams === 'none') return;
       want.push(String(a.id));
     };
     plan.new.forEach(x => consider(x.activity, x.record));
@@ -103,6 +103,12 @@ class VeloStravaSync {
   }
 
   // ------------------------------------------------------------ helpers --
+  /** The ride has recorded samples that are saved but not in memory (js/app-ride-detail.js). */
+  static unloaded(r) { return !!r && !(Array.isArray(r.samples) && r.samples.length) && Number(r.sampleSummary && r.sampleSummary.n) > 0; }
+  /** Comparing such a ride would take it for one without samples and could replace what was recorded, so that stops. */
+  static requireSamples(r) {
+    if (VeloStravaSync.unloaded(r)) throw new Error(`The second-by-second data of "${r.title || r.id}" is not loaded, so nothing was compared or changed. Try the sync again.`);
+  }
   static isStravaRecord(r) { return !!r && r.source === VeloStravaSync.SOURCE; }
   static isAppNative(r) { return !!r && r.source !== VeloStravaSync.SOURCE; }
   /** The Strava activity id an app-native ride is linked to (or ''). */
@@ -271,7 +277,9 @@ class VeloStravaSync {
       if (n(r.avgHr) > 0) facts.push(`avg HR ${r.avgHr}${n(r.maxHr) > 0 ? `, max ${r.maxHr}` : ''} bpm`);
       if (n(r.sufferScore) > 0) facts.push(`Strava relative effort ${r.sufferScore}`);
       if (n(r.totalCalories) > 0) facts.push(`${r.totalCalories} kcal`);
-      const notes = clean(r.description || (r.exercises || []).join('; '), 300);
+      // A gym session is its sets: long enough for all of them.
+      const lift = r.activityType === 'strength' && Array.isArray(r.exercises) && r.exercises.length;
+      const notes = lift ? clean(r.exercises.join('; '), 900) : clean(r.description, 300);
       return `- ${when}: ${r.sportType || r.activityType} "${clean(r.title, 80)}" (${facts.join(', ')})${notes ? ` - notes: ${notes}` : ''}`;
     });
     const more = list.length > max ? `\n- ...and ${list.length - max} older ones` : '';
@@ -323,6 +331,7 @@ class VeloStravaSync {
     if (kcal > 0) rec.totalCalories = Math.round(kcal);
 
     if (kind === 'ride') {
+      VeloStravaSync.requireSamples(existing);
       const ftp = n(existing && existing.ftpAtRide) || n(opts.ftp) || 185;
       rec.ftpAtRide = ftp;
       // Second-by-second power: freshly fetched streams, else the samples already imported.
@@ -382,6 +391,7 @@ class VeloStravaSync {
   /** Combine matched summaries while preserving local samples and measured training load. */
   static combineRecord(ride, activity, opts = {}) {
     const S = VeloStravaSync;
+    S.requireSamples(ride);
     const summary = S.toRecord(activity, opts, ride);
     // Hevy records own their title, duration, exercises and strength load; only fill missing HR/calories/effort.
     if (ride && ride.source === 'Hevy') {
@@ -639,6 +649,7 @@ class VeloStravaSync {
     const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})]);
     const changes = [];
     keys.forEach(k => {
+      if (k === 'sampleSummary') return; // made from the samples, not a field of the ride
       if (k === 'samples') { if (a.samples !== b.samples && VeloStravaSync.stable(a.samples || null) !== VeloStravaSync.stable(b.samples || null)) changes.push(k); return; }
       if (VeloStravaSync.stable(a[k]) !== VeloStravaSync.stable(b[k])) changes.push(k);
     });
@@ -698,7 +709,7 @@ class VeloStravaSync {
       const link = plan.linked.find(x => x.rideId === r.id);
       const activity = refresh ? refresh.activity : link && link.activity;
       const expected = activity ? S.combineRecord(r, activity, plan.opts) : r;
-      const strip = (x) => { const { strava, samples, ...rest } = x; return rest; };
+      const strip = (x) => { const { strava, samples, sampleSummary, ...rest } = x; return rest; };
       const samplesOk = Array.isArray(r.samples) && r.samples.length ? a.samples === r.samples
         : S.stable(a.samples) === S.stable(expected.samples);
       if (S.stable(strip(a)) !== S.stable(strip(expected)) || !samplesOk) errs.push(`app ride ${r.id} has unexpected changes`);
@@ -706,14 +717,22 @@ class VeloStravaSync {
       if (was && was !== now) errs.push(`app ride ${r.id} would lose its Strava link`);
       if (!was && now !== linkIds.get(r.id)) errs.push(`app ride ${r.id} got an unexpected link`);
     });
-    const seen = new Map();
-    const appLinked = new Set(after.filter(S.isAppNative).map(S.linkOf).filter(Boolean));
-    after.filter(S.isStravaRecord).forEach(r => {
-      const sid = String(r.stravaActivityId);
-      if (seen.has(sid)) errs.push(`Strava activity ${sid} imported twice`);
-      seen.set(sid, r);
-      if (appLinked.has(sid)) errs.push(`Strava activity ${sid} is both imported and linked to a ride`);
-    });
+    // A sync must not make doubles. Ones that were there before (a merged backup or phone sync can bring them) and that
+    // this sync leaves alone are no reason to refuse it: a sync whose range covers them removes the imported copy.
+    const doubles = (list) => {
+      const twice = new Set(), both = new Set(), seen = new Set();
+      const appLinked = new Set(list.filter(S.isAppNative).map(S.linkOf).filter(Boolean));
+      list.filter(S.isStravaRecord).forEach(r => {
+        const sid = String(r.stravaActivityId);
+        if (seen.has(sid)) twice.add(sid);
+        seen.add(sid);
+        if (appLinked.has(sid)) both.add(sid);
+      });
+      return { twice, both };
+    };
+    const had = doubles(before), has = doubles(after);
+    has.twice.forEach(sid => { if (!had.twice.has(sid)) errs.push(`Strava activity ${sid} imported twice`); });
+    has.both.forEach(sid => { if (!had.both.has(sid)) errs.push(`Strava activity ${sid} is both imported and linked to a ride`); });
     before.filter(S.isStravaRecord).forEach(r => {
       if (!S.inRange(r.date, plan.range) && afterById.get(r.id) !== r) errs.push(`record ${r.id} outside the range would change`);
     });

@@ -43,17 +43,27 @@ Events are never shortened or eased. The daily check-in can still ease or cancel
 | Ride instead of run | You reported pain. |
 | Everything the coach proposes | See below. |
 
-Later weeks stay as written, so events keep their dates.
+The first four are made without asking when **Adjust my plan by itself** is on (Calendar or My Training; off to begin with). Each change is listed with its reason and an **Undo**, and is taken back when the missed session turns up late from a watch. The coach's proposals always wait for **Accept**.
+
+The file never changes and events keep their dates. Later weeks in the Calendar show how the rules for runs, long rides and intervals would play out from here, with what the plan said next to it.
+
+## In the Calendar
+
+- **Week, month, year**: sessions and time done of those due so far, by sport, what was missed or left out, and the next tests and events with whether you are on track for them.
+- **Days**: a tick under an activity names the session it stands for. A click on a planned session opens it in My Training.
+- **Delete**: the bin on a planned session takes just that one out of the plan, with **Undo** for a moment. Events, tests and other marked days ask first. In My Training every session has **Delete** next to **Skip**: a skipped session stays in sight as left out, a deleted one is gone from the week, the totals and what the coach sees. **Deleted sessions** under the week puts them back.
+- **Year**: a bar per week, planned and done.
 
 ## The coach
 
 **Your coach** in My Training says how the last week went, what was adjusted and what it proposes.
 
 - **Once a week**, after a week of the plan has ended, the AI looks at it by itself. It uses your own AI key. Switch it off with **Weekly review by the AI coach** in the settings.
-- **Something changed?** Type it ("away next week", "my knee hurts") and press **Update my plan**. **Plan** in the coach chat does the same.
-- **Without an AI key** the rules above still work and the box understands a few plain words: away, busy, ill, or pain when running.
+- **Something changed?** Type it ("away next week", "my knee hurts", "add a ride on 1 and 3 January") and press **Update my plan**. **Plan** in the coach chat does the same.
+- **Without an AI key** the rules above still work and the box understands a few plain words: away, busy, ill, pain when running, or a ride, run or gym session to add on a day you name.
+- **What it sees**: every activity of the last six weeks, whatever the sport, gym sessions with each set. On the PC, and on a phone that uses the PC's AI key, it can also look things up in the whole history.
 
-The AI can only propose: move, leave out, replace a ride or run, change sets or weights, or make a week easier. Each proposal is checked before you see it. Too big a step, two hard days next to each other, another week, an event or an unknown session is refused and listed under **Not used**.
+The AI can only propose: move, leave out, replace a ride or run, change sets or weights, make a week easier and, when you ask for it, add a session or put a skipped one back. A new session is held to what your last weeks allow, and the reason says when it is shorter than you asked. Each proposal is checked before you see it. Too big a step, two hard days next to each other, another week, an event or an unknown session is refused and listed under **Not used** (**Not possible** when you had asked for it), each with its reason.
 
 It can change this week and the next three. For longer changes, load a new file.
 
@@ -113,6 +123,8 @@ A file with mistakes is refused, with the week and session of each. `tests/sampl
 
 | File | What it does |
 |---|---|
+| `js/velo-plan-track.js` | Planned against done, the weeks ahead, goals, and the changes made by themselves (pure) |
+| `js/app-plan-calendar.js`, `css/plan-calendar.css` | The plan in the Calendar |
 | `js/velo-year-plan.js` | Reads the file, gives its weeks to `js/velo-training.js`, and holds the rules above (pure) |
 | `js/velo-plan-coach.js` | The prompt, the check of every proposal, the review without an AI (pure) |
 | `js/app-year-plan.js` | The page: file, year ridge, coach card, weekly review, coach chat (mixin) |
@@ -120,4 +132,4 @@ A file with mistakes is refused, with the week and session of each. `tests/sampl
 
 The plan is kept in the setting `apex_year_plan_v1`. What you follow, the accepted changes and the last review are part of `apex_training_v1` (`follow`, `adj`, `review`, and `as` on a week).
 
-Tests: `tests/year-plan.test.js`, `tests/plan-coach.test.js`, `tests/year-plan-browser.cjs`, and the "dated plan" flow of `mobile/tests/phone-ux.cjs`.
+Tests: `tests/year-plan.test.js`, `tests/plan-track.test.js`, `tests/plan-calendar-browser.cjs`, `tests/plan-coach.test.js`, `tests/year-plan-browser.cjs`, and the "dated plan" flow of `mobile/tests/phone-ux.cjs`.

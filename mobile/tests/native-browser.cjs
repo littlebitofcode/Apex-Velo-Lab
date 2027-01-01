@@ -501,7 +501,7 @@ async function migrationFlow(browser, errors) {
   assert.equal(moved.sampleSummary.n, 600, 'the summary was made during the move');
   await page.evaluate(() => app.showRideSummary(app.completedWorkouts.find((r) => r.id === 'ride_before_update')));
   // On the phone the summary opens as the History tab's ride page (src/native-history.js), once the samples are in.
-  await page.waitForFunction(() => ApexNative.shell.current.route === 'history/ride_before_update' && document.querySelector('.av-ride-detail #modalRideDetails .inspector-header-stats'));
+  await page.waitForFunction(() => ApexNative.shell.current.route === 'history/ride_before_update' && document.querySelector('.av-ride-detail #modalRideDetails .av-act-top'));
   assert.deepEqual(await page.evaluate(() => app.completedWorkouts.find((r) => r.id === 'ride_before_update').samples), samples, 'opening the ride loads its exact samples');
   await page.evaluate(() => ApexNative.shell.go('history'));
   assert.equal(phone.db.prepare('SELECT COUNT(*) AS n FROM rides').get().n, 6);
@@ -850,11 +850,12 @@ async function brokerFlow(browser, errors) {
     await page.locator('#askThread .coach-workout [data-coach-act="save"]').click();
     assert.ok(await page.evaluate(() => app.loadSavedWorkouts().some((w) => w.title === 'Quick Tempo Thirty')), 'saved to the library');
     assert.equal(await page.locator('#askThread .coach-workout [data-coach-act="save"]').isDisabled(), true);
-    assert.match(await page.locator('#avToday').innerText(), /today's coach workout[\s\S]*Quick Tempo Thirty[\s\S]*Ride/i, "today's coach workout is one tap from the ride, above the chat");
+    assert.match(await page.locator('#avToday').innerText(), /today's coach workout[\s\S]*Quick Tempo Thirty[\s\S]*Load/i, "today's coach workout is one tap to load, above the chat");
     await page.locator('#askThread .coach-workout [data-coach-act="ride"]').click();
-    await page.waitForFunction(() => app.currentWorkout.title === 'Quick Tempo Thirty' && ApexNative.shell.current.route === 'ride/live' && app.isPlaying);
+    await page.waitForFunction(() => app.currentWorkout.title === 'Quick Tempo Thirty' && ApexNative.shell.current.route === 'ride' && !app.isPlaying && app.totalElapsedSeconds === 0);
+    assert.match(await page.locator('.av-plan .av-plan-title').innerText(), /Quick Tempo Thirty/);
     await page.evaluate(() => app.resetWorkout(false)); // discard it: the check below builds another
-    step('Coach chat: a workout from the rider\'s message, with the engine switched in place (all switchers and Settings follow); the length and the chat so far reach the coach; saved, shown as today\'s, started from Ride now');
+    step('Coach chat: a workout from the rider\'s message, with the engine switched in place (all switchers and Settings follow); the length and the chat so far reach the coach; saved, shown as today\'s, loaded into cockpit without auto-starting');
 
     // A fresh chat, after riding today: the Today line points at today's ride (the phone UX checks cover Workout for
     // today on a day with nothing yet); the empty chat's first workout example asks the coach from the form alone.
@@ -870,8 +871,10 @@ async function brokerFlow(browser, errors) {
     await pick.selectOption('claude-opus-5-5');
     await page.locator('#btnCoachOptions').click();
     assert.equal(await page.evaluate(() => app.aiCoach.model), 'claude-opus-5-5', 'switched back in the chat');
-    assert.match(await page.locator('#avToday').innerText(), /Quick Tempo Thirty[\s\S]*Ride/, 'the new workout becomes today\'s');
-    step('Coach chat: today\'s workout from the form alone in one tap from the empty chat; it becomes today\'s above the chat');
+    assert.match(await page.locator('#avToday').innerText(), /Quick Tempo Thirty[\s\S]*Load/, 'the new workout becomes today\'s');
+    await page.locator('#avToday #avTodayGo').click();
+    await page.waitForFunction(() => app.currentWorkout.title === 'Quick Tempo Thirty' && ApexNative.shell.current.route === 'ride' && !app.isPlaying && app.totalElapsedSeconds === 0);
+    step('Coach chat: today\'s workout from the form alone in one tap from the empty chat; it becomes today\'s above the chat and loads into cockpit without auto-starting');
 
     // ------------------------------------------------------------- health (intervals.icu) --
     const icuKey = 'abc123def456ghi789jkl0';

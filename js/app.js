@@ -6,7 +6,7 @@
  * PowerMatch, the cockpit HUD, Zen mode and the single 60 fps render loop.
  *
  * Feature areas live in prototype mixins loaded after this file:
- *   app-analytics.js  - Chart.js charts, PMC explorer, MMP, progression dashboard
+ *   app-analytics.js  - Chart.js charts, PMC explorer, progression dashboard (power curve: app-pdc.js)
  *   app-ana-studio.js - Analytics modules: dock, panels, drill-down, insights, zoom / expand
  *   app-history.js    - history table, ride review, exports, imports, calendar
  *   app-coach.js      - AI coach UI and the workout-architect preview
@@ -63,7 +63,7 @@ class VeloApp {
 
     // BLE telemetry caches
     this.blePedal = { name: 'Power meter', watts: null, cadence: null, leftPct: null, rightPct: null, torque: null, lastTime: -1e9 };
-    this.bleTrainer = { name: 'Smart trainer', watts: null, cadence: null, speed: null, distanceMeters: null, lastTime: -1e9 };
+    this.bleTrainer = { name: 'Smart trainer', watts: null, cadence: null, speed: null, distanceMeters: null, gear: null, lastTime: -1e9 };
     this.bleHr = { hr: null, contact: null, lastTime: -1e9 };
     this.bleBattery = { trainer: null, pedals: null, hr: null };
     this.lowBatteryWarned = { trainer: false, pedals: false, hr: false };
@@ -125,6 +125,7 @@ class VeloApp {
     if (this.initDevicesUi) this.initDevicesUi();
     this.initCharts();
     if (this.initStrengthAnalytics) this.initStrengthAnalytics();
+    if (this.initRunWalk) this.initRunWalk();
     this.initKeyboardShortcuts();
     this.initCalendarEvents();
     this.initAiCoachUi();
@@ -192,9 +193,10 @@ class VeloApp {
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
 
-  showToast(msg, type = 'info', confirmed = false) {
+  /** A short message. `action` { label, run } adds one button to it ("Undo") and leaves it a little longer. */
+  showToast(msg, type = 'info', confirmed = false, action = null) {
     if (!confirmed && window.VeloStorage?.enabled && ['success','info'].includes(type) && /\bsaved\b/i.test(msg)) {
-      return VeloStorage.flush().then(() => this.showToast(msg, type, true), () => this.showToast('Saving needs attention. Keep this tab open or export important data.', 'warning', true));
+      return VeloStorage.flush().then(() => this.showToast(msg, type, true, action), () => this.showToast('Saving needs attention. Keep this tab open or export important data.', 'warning', true));
     }
     let container = document.querySelector('.toast-container');
     if (!container) {
@@ -207,12 +209,18 @@ class VeloApp {
     toast.className = `toast-msg toast-${type}`;
     toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
     toast.innerHTML = `<span class="toast-dot"></span><span>${VeloApp.esc(msg)}</span>`;
+    const close = () => { toast.classList.remove('show'); setTimeout(() => toast.remove(), 260); };
+    if (action) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'toast-action';
+      b.textContent = action.label;
+      b.addEventListener('click', () => { close(); action.run(); });
+      toast.appendChild(b);
+    }
     container.appendChild(toast);
     requestAnimationFrame(() => toast.classList.add('show'));
-    setTimeout(() => {
-      toast.classList.remove('show');
-      setTimeout(() => toast.remove(), 260);
-    }, type === 'error' ? 6000 : 3600);
+    setTimeout(close, action ? 9000 : type === 'error' ? 6000 : 3600);
   }
 
   openModal(id) {
@@ -256,7 +264,8 @@ class VeloApp {
     const wasOpen = m.classList.contains('open');
     m.classList.remove('open');
     if (id === 'hardwareModal' && this.closeDevicesFocus) this.closeDevicesFocus();
-    if (id === 'rideSummaryModal') this.destroyScrubChart();
+    if (id === 'rideSummaryModal') { this._reviewToken = (this._reviewToken || 0) + 1; this.destroyScrubChart(); } // a review still loading stays closed
+    if (id === 'stravaSyncModal' && this.releaseSyncDetail && !this._syncBusy) this.releaseSyncDetail();
     if (this._modalStack) {
       const idx = this._modalStack.findIndex(x => x.id === id);
       const entry = idx >= 0 ? this._modalStack.splice(idx, 1)[0] : null;
@@ -589,6 +598,7 @@ class VeloApp {
   selectWorkout(workout) {
     if (!workout || !workout.intervals || !workout.intervals.length) return;
     this.currentWorkout = JSON.parse(JSON.stringify(workout));
+    this._cockpitLoadedWorkout = false;
     this.intervalIndex = 0;
     this.intervalSecondsRemaining = this.currentWorkout.intervals[0].duration;
     this.renderIntervalTrack();
@@ -599,10 +609,11 @@ class VeloApp {
 
   /** Loads a workout object into the cockpit, resets the session and switches tab (never auto-starts). */
   loadWorkoutObjectIntoCockpit(workout) {
-    if (!workout) return;
+    if (!workout || !workout.intervals || !workout.intervals.length) return;
     if (this.totalElapsedSeconds > 10 && !confirm('Replace the current session? Unsaved telemetry will be discarded.')) return;
     this.selectWorkout(workout);
     this.resetWorkout(false);
+    this._cockpitLoadedWorkout = true; // the phone's Today shows and starts it before the plan's session
     this.switchTab('cockpit');
   }
 
@@ -922,6 +933,7 @@ class VeloApp {
       this.currentWorkout = { ...this.currentWorkout, intervals: this.currentWorkout.intervals.filter(iv => !iv.extension && !iv.rampExtension) };
     }
     this.isPlaying = false;
+    this._cockpitLoadedWorkout = false;
     this.releaseWakeLock();
     this.isWorkoutCompleted = false;
     this.clock.stop();
@@ -1333,6 +1345,7 @@ class VeloApp {
     this.clock.stop();
     this.ble.stopTrainerWorkout();
     this.isWorkoutCompleted = true;
+    this._cockpitLoadedWorkout = false;
     this.updatePlaybackControlsUi();
     this.updatePowerSourceBadge();
     if (this.isZenMode) this.toggleZenMode();
@@ -1436,6 +1449,11 @@ class VeloApp {
         if (data.distanceMeters !== undefined && data.distanceMeters !== null) this.bleTrainer.distanceMeters = data.distanceMeters;
         this.bleTrainer.lastTime = now;
         return;
+      case 'gear':
+        this.bleTrainer.gear = data.gear;
+        this.renderGear();
+        if (this.publishSoon) this.publishSoon(); // a shift reaches the phone at once
+        return;
       case 'hr':
         this.bleHr.hr = (typeof data.hr === 'number' && data.hr > 0) ? data.hr : null;
         this.bleHr.contact = data.contact === undefined ? null : data.contact;
@@ -1481,6 +1499,17 @@ class VeloApp {
     if (this.publishSoon) this.publishSoon(); // link state / battery changes reach the phone at once
   }
 
+  /** The bike's current gear, for the ride screen, Zen, the mini HUD and the phone; null when no bike reports one. */
+  gearLabel() { return this.bleTrainer?.gear ? VeloBle.gearLabel(this.bleTrainer.gear) : null; }
+
+  /** Shows the gear on the cockpit and in Zen; both stay hidden on a trainer that does not report gears. */
+  renderGear() {
+    const g = this.gearLabel();
+    ['valGear', 'zenGear'].forEach(id => this.setText(id, g ? g.text : '--'));
+    ['valGearSub', 'zenGearSub'].forEach(id => this.setText(id, g ? g.sub : ''));
+    ['gearBadge', 'zenTileGear'].forEach(id => { const el = this.$(id); if (el) el.hidden = !g; });
+  }
+
   deviceLabel(kind) {
     const slot = this.ble?.slots?.[kind];
     const alias = this.ble?._knownIds?.()[kind]?.alias;
@@ -1490,6 +1519,8 @@ class VeloApp {
   onDeviceDisconnected(kind, willReconnect) {
     if (kind === 'trainer') {
       this.bleTrainer.watts = null; this.bleTrainer.cadence = null; this.bleTrainer.speed = null; this.bleTrainer.distanceMeters = null;
+      this.bleTrainer.gear = null;
+      this.renderGear();
     } else if (kind === 'pedals') {
       this.blePedal.watts = null; this.blePedal.cadence = null; this.blePedal.leftPct = null; this.blePedal.rightPct = null;
       if (this.calibration.phase !== 'idle') this.finishCalibration(false, 'Pedals disconnected during calibration.');
@@ -1705,6 +1736,10 @@ class VeloApp {
     setState('hwTrainerStatusBadge', 'hwTrainerState', dt, trainerConnected || trainerLive);
     this.setText('hwTrainerSpeedVal', (trainerConnected || trainerLive) ? `${(this.currentSpeed || 0).toFixed(1)} km/h` : '-- km/h');
     this.setText('hwTrainerDistVal', (trainerConnected || trainerLive) ? `${(this.totalDistanceKm || 0).toFixed(2)} km` : '-- km');
+    const gearLabel = this.gearLabel(), gearState = this.ble?.slots?.trainer?.gearState;
+    const gearRow = this.$('hwTrainerGearRow');
+    if (gearRow) gearRow.hidden = !gearLabel && !gearState;
+    this.setText('hwTrainerGearVal', gearLabel ? `${gearLabel.text} (${gearLabel.sub})` : gearState === 'pair' ? 'Pair the bike once more to show gears' : 'Shift once to show it');
     this.setText('hwTrainerTargetVal', `${this.getCurrentTargetWatts()} W`);
     this.setText('hwTrainerCommandedVal', this.lastCommandedErgWatts !== null ? `${this.lastCommandedErgWatts} W` : '-- W');
     this.setText('hwTrainerBattery', this.bleBattery.trainer !== null ? `${this.bleBattery.trainer}%` : '--');
@@ -2231,6 +2266,7 @@ class VeloApp {
     let progress = cur ? before + Math.max(0, cur.duration - this.intervalSecondsRemaining) : total;
     if (this.isPlaying && cur) progress += this.clock.subSecondProgress(); // sub-second interpolation -> smooth motion
     const x = Math.min(w - 1, Math.max(1, (progress / total) * w));
+    this._trackGap = Math.min(500, (total * 500) / (w * dpr)); // ms the playhead needs for half a screen pixel
 
     // Ridden part of the profile in full colour: the bright layer, clipped at the playhead.
     const layer = this.trackCache.canvas;
@@ -2463,12 +2499,12 @@ class VeloApp {
   // ------------------------------------------------------- render loop --
   /** One rAF loop for the playhead and the diagnostics drawer. Idles when hidden. */
   start60FpsLoop() {
-    let lastPanel = 0;
+    let lastPanel = 0, lastTrack = 0;
     const loop = (time) => {
       this.animFrameId = requestAnimationFrame(loop);
       if (document.hidden) return;
 
-      if (this.activeTab === 'cockpit' && !this.isZenMode && this.isPlaying) this.drawIntervalTrack(false);
+      if (this.activeTab === 'cockpit' && !this.isZenMode && this.isPlaying && time - lastTrack >= (this._trackGap || 0)) { lastTrack = time; this.drawIntervalTrack(false); }
       if (time - lastPanel > 500) {
         lastPanel = time;
         if (this.$('hardwareModal')?.classList.contains('open')) this.updateHardwarePanel();
@@ -2506,6 +2542,8 @@ class VeloApp {
       if (b === btn) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
     });
     document.querySelectorAll('.tab-view').forEach(v => v.classList.toggle('active', v.id === 'view-' + tabKey));
+    // Another page opens at its top, not where the last one was scrolled to. (The Android shell scrolls by itself.)
+    if (this.activeTab !== tabKey && !document.documentElement.classList.contains('apex-native')) window.scrollTo({ top: 0, behavior: 'instant' });
     this.activeTab = tabKey;
     this.handleTabSwitched(tabKey);
   }
@@ -2872,8 +2910,11 @@ class VeloApp {
     });
   }
 
-  /** Cycling records only (non-cycling Strava activities stay out of power/fitness analytics). */
-  cyclingRides() { return (this.completedWorkouts || []).filter(r => VeloMetrics.isCycling(r)); }
+  /** Every activity once: an activity stored both as a file and as its Strava import counts one time. */
+  countedWorkouts() { return VeloDedupe.countOnce(this.completedWorkouts || []); }
+
+  /** Cycling records only (non-cycling Strava activities stay out of power/fitness analytics), each ride once. */
+  cyclingRides() { return this.countedWorkouts().filter(r => VeloMetrics.isCycling(r)); }
 
   /** PMC options (strength load toggles); defaults when the Strava sync module is absent. */
   pmcOpts() { return this.pmcOptions ? this.pmcOptions() : {}; }
@@ -2907,7 +2948,8 @@ class VeloApp {
    */
   persistHistoryLocal() {
     try {
-      const cache = window.VeloStorage?.enabled ? this.completedWorkouts.map(({ samples, ...rest }) => rest) : this.completedWorkouts;
+      const cache = window.VeloStorage?.onDemand ? this.completedWorkouts.map(({ samples, sampleSummary, ...rest }) => rest)
+        : window.VeloStorage?.enabled ? this.completedWorkouts.map(({ samples, ...rest }) => rest) : this.completedWorkouts;
       localStorage.setItem('apex_velo_history', JSON.stringify(cache));
       return true;
     } catch (e) {
@@ -2989,6 +3031,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   window.app = app = new VeloApp();
   if (window.VeloStorage) VeloStorage.render();
   if (window.VeloStorage) VeloStorage.initRecovery(app).catch(() => {});
+  if (app.finishRideSummaries) app.finishRideSummaries();
   if (window.__APEX_ARCHIVE_ERROR__) app.showToast(window.__APEX_ARCHIVE_ERROR__, 'warning');
 });
 

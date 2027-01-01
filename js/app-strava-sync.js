@@ -128,7 +128,7 @@
     async renderStravaSyncStatus() {
       const undoBtn = document.getElementById('btnStravaUndo');
       const info = document.getElementById('stravaSyncUndoInfo');
-      const last = await this.latestStravaBackup();
+      const last = (await this.listStravaBackupHeads())[0] || null;
       if (undoBtn) undoBtn.disabled = !last;
       if (info) {
         info.textContent = last
@@ -201,6 +201,28 @@
       };
     },
 
+    // ------------------------------------------------- second-by-second data --
+    /**
+     * A plan compares rides with their samples, so those of every ride it can touch are loaded first: rides around
+     * the range, and rides linked to or imported from one of its activities. Throws when they cannot be loaded.
+     */
+    async loadSyncDetail({ range, fetched, decisions = {} }) {
+      if (!window.VeloStorage?.onDemand) return;
+      const ids = new Set(fetched.activities.map(a => String(a.id)));
+      const chosen = new Set(Object.entries(decisions).filter(([id]) => ids.has(id)).map(([, d]) => d && d.target).filter(Boolean));
+      const from = range.afterMs - 2 * 86400000, to = range.beforeMs + 2 * 86400000;
+      const near = (r) => { const t = Date.parse(r.date); return t >= from && t <= to; };
+      const loaded = await this.loadRideDetail(this.completedWorkouts.filter(r => near(r) || ids.has(String(r.stravaActivityId || '')) || ids.has(S().linkOf(r)) || chosen.has(r.id)));
+      this._syncDetail ||= new Set();
+      loaded.forEach(r => this._syncDetail.add(r));
+    },
+
+    releaseSyncDetail() {
+      const rides = [...(this._syncDetail || [])];
+      this._syncDetail = null;
+      if (rides.length) this.releaseRideDetail(rides);
+    },
+
     // ------------------------------------------------------------- preview --
     async previewStravaSync(choice) {
       if (this._syncBusy) return null;
@@ -211,6 +233,7 @@
         const fetched = await this.fetchStravaRange(range);
         const state = this.loadStravaSyncState();
         this._stravaSyncPreview = { range, choice: c, fetched, decisions: { ...state.decisions }, state };
+        await this.loadSyncDetail(this._stravaSyncPreview);
         this.replanStravaSync();
         await this.fetchStravaStreams(this._stravaSyncPreview);
         this.setSyncProgress('', false);
@@ -222,6 +245,7 @@
         this.setSyncProgress('', false);
         const msg = e.message || String(e);
         this._stravaSyncPreview = null;
+        this.releaseSyncDetail();
         this.renderStravaSyncError(msg, e.needsConnect || e.needsReconnect);
         this.showToast(msg, 'error');
         return null;
@@ -292,6 +316,7 @@
     cancelStravaSync() {
       this._stravaSyncPreview = null;
       this.closeModal('stravaSyncModal');
+      this.releaseSyncDetail();
     },
 
     renderStravaSyncError(msg, reconnect) {
@@ -376,31 +401,46 @@
     /**
      * Everything a sync can change, captured exactly. Ride samples are kept by reference (they are
      * still stored at undo time), except for records the sync deletes or whose samples it replaces:
-     * those samples are stored in full, since they will be gone.
+     * those samples are stored in full, since they will be gone. `samplesAdded` says which rides had
+     * none and get some from the sync ({ rideId: count }): only those lose them again with an undo.
      */
     async snapshotForSync(next = null) {
       const idb = await VeloDB.getAllRides();
       if (idb === null) throw new Error('The ride database could not be read, so no restore point could be made. Nothing was changed.');
-      const full = new Set();
+      const onDemand = !!window.VeloStorage?.onDemand;
+      const full = new Set(), samplesAdded = {};
       if (next) {
         (next.del || []).forEach(id => full.add(id));
         const memById = new Map(this.completedWorkouts.map(r => [r.id, r]));
         (next.put || []).forEach(q => {
           const m = memById.get(q.id);
-          if (m && Array.isArray(m.samples) && m.samples.length && q.samples !== m.samples) full.add(q.id);
+          if (!m) return;
+          const brings = Array.isArray(q.samples) && q.samples.length;
+          if (this.storedSampleCount(m)) { if (q.samples !== m.samples && (brings || !onDemand)) full.add(q.id); }
+          else if (brings) samplesAdded[q.id] = q.samples.length;
         });
+      }
+      // The rides came without samples from the PC: the ones this restore point has to carry itself are read in full.
+      let stored = new Map();
+      if (onDemand) {
+        const carry = idb.filter(r => full.has(r.id) && this.storedSampleCount(r));
+        if (carry.length) stored = await VeloStorage.rideSamples(carry.map(r => r.id));
+        if (carry.some(r => stored.get(String(r.id))?.length !== this.storedSampleCount(r))) throw new Error('The second-by-second data for the restore point could not be read. Nothing was changed.');
       }
       const strip = (r) => {
         const o = {};
         Object.keys(r).forEach(k => {
+          if (k === 'sampleSummary') return;
           o[k] = k === 'samples' && Array.isArray(r.samples) && !full.has(r.id) ? { [SAMPLES_REF]: r.samples.length } : r[k];
         });
+        if (onDemand && this.storedSampleCount(r)) o.samples = !full.has(r.id) ? { [SAMPLES_REF]: this.storedSampleCount(r) } : stored.get(String(r.id)) || r.samples;
         return o;
       };
       return {
         local: { history: rawGet('apex_velo_history'), block: rawGet(VeloBlockPlanner.STORAGE_KEY), syncState: rawGet(S().STATE_KEY) },
         idb: idb.map(strip),
-        memory: this.completedWorkouts.map(strip)
+        memory: this.completedWorkouts.map(strip),
+        samplesAdded
       };
     },
 
@@ -414,24 +454,26 @@
       return key;
     },
 
-    async listStravaBackups() {
-      const all = await VeloDB.listSettings(S().BACKUP_PREFIX);
+    /** The restore points, newest first, without the rides in them (each one holds the whole history). */
+    async listStravaBackupHeads() {
+      const all = await VeloDB.listSettingHeads(S().BACKUP_PREFIX);
       return (all || []).sort((a, b) => b.createdAt - a.createdAt);
     },
 
     async latestStravaBackup() {
-      const list = await this.listStravaBackups();
-      return list[0] || null;
+      const [last] = await this.listStravaBackupHeads();
+      return last ? VeloDB.getSetting(last.key) : null;
     },
 
     async pruneStravaBackups() {
-      const list = await this.listStravaBackups();
+      const list = await this.listStravaBackupHeads();
       for (const b of list.slice(S().KEEP_BACKUPS)) await VeloDB.deleteSetting(b.key);
     },
 
     /** Mirrors a history list to localStorage like persistHistoryLocal (full, else summaries). */
     writeHistoryLocal(list) {
       if (this._syncFailAt === 'local') return false;
+      if (window.VeloStorage?.onDemand) list = list.map(({ samples, sampleSummary, ...rest }) => rest); // the PC has the samples
       try { localStorage.setItem('apex_velo_history', JSON.stringify(list)); return true; } catch (e) {
         try { localStorage.setItem('apex_velo_history', JSON.stringify(list.map(({ samples, ...rest }) => rest))); return true; } catch (e2) { return false; }
       }
@@ -443,8 +485,27 @@
       if (current === null) throw new Error('The ride database could not be read - nothing was restored.');
       const curById = new Map(current.map(r => [r.id, r]));
       const memById = new Map(this.completedWorkouts.map(r => [r.id, r]));
+      const onDemand = !!window.VeloStorage?.onDemand, dropSamples = [];
+      const recorded = (r) => Array.isArray(r.samples) && r.samples.length > 0;
+      const refers = (r) => (r.samples && r.samples[SAMPLES_REF] !== undefined) || this.storedSampleCount(r) > 0;
+      // Samples the PC still has are never sent back or replaced: the ride is saved without them, which keeps them.
+      // Only what the sync itself added goes again (restore points of earlier versions tell it by `streams`).
+      if (onDemand) for (const r of snap.idb) {
+        const cur = curById.get(r.id), n = this.storedSampleCount(cur);
+        if (!n || recorded(r) || refers(r)) continue;
+        if (snap.samplesAdded ? snap.samplesAdded[r.id] === n : cur.streams === 'ok' && r.streams !== 'ok') dropSamples.push(r.id);
+      }
       const withSamples = (r, pool) => {
         const o = {};
+        if (onDemand && !recorded(r)) {
+          const cur = curById.get(r.id), n = this.storedSampleCount(cur);
+          const { samples, sampleSummary, ...rest } = r;
+          if (refers(r)) {
+            if (!n) throw new Error(`Samples of ride ${r.id} are missing - nothing was restored.`);
+          } else if (samples !== undefined) rest.samples = samples;
+          if (n && !dropSamples.includes(r.id)) { delete rest.samples; rest.sampleSummary = cur.sampleSummary; }
+          return rest;
+        }
         for (const k of Object.keys(r)) {
           if (k === 'samples' && r.samples && r.samples[SAMPLES_REF] !== undefined) {
             const src = pool.get(r.id) || curById.get(r.id) || memById.get(r.id);
@@ -461,9 +522,13 @@
       const keepIds = new Set(extraNative.map(r => r.id));
       const del = current.filter(r => !snapIds.has(r.id) && !keepIds.has(r.id)).map(r => r.id);
       // Exact: a record that had no samples before the sync gets none back (streams added by the sync go).
-      const ok = await VeloDB.applyRideChanges(idbRides, del, { exact: true });
+      const ok = await VeloDB.applyRideChanges(idbRides, del, onDemand ? { dropSamples } : { exact: true });
       if (!ok) throw new Error('Could not write the ride database - nothing was restored.');
       const memory = [...extraNative, ...snap.memory.map(r => withSamples(r, memById))];
+      if (onDemand) { // the very samples that were just saved, so the page knows that the PC has them
+        const saved = new Map(idbRides.filter(recorded).map(r => [r.id, r.samples]));
+        for (const r of memory) if (recorded(r) && saved.has(r.id)) r.samples = saved.get(r.id);
+      }
       const setRaw = (k, v) => { if (v === null || v === undefined) localStorage.removeItem(k); else localStorage.setItem(k, v); };
       if (extraNative.length) this.writeHistoryLocal(memory); else setRaw('apex_velo_history', snap.local.history);
       setRaw(VeloBlockPlanner.STORAGE_KEY, snap.local.block);
@@ -481,10 +546,12 @@
       this._syncBusy = true;
       const btn = document.getElementById('btnStravaSyncApply');
       if (btn) { btn.disabled = true; btn.classList.add('is-loading'); }
-      const before = this.completedWorkouts;
+      let before = this.completedWorkouts;
       let backupKey = null, idbWritten = false;
       try {
         // Plan again against the history as it is now (a ride may have been saved meanwhile).
+        await this.loadSyncDetail(p);
+        before = this.completedWorkouts;
         const plan = this.replanStravaSync();
         const next = S().nextState(before, plan);
         const errors = S().validate(before, next.history, plan);
@@ -523,6 +590,7 @@
         await this.pruneStravaBackups();
         if (this.reviewTrainingBlock) this.reviewTrainingBlock({ announce: true });
         this.afterHistoryReplaced();
+        await this.settleRideDetail(next.put);
         this.renderStravaSyncStatus();
         this.setStravaSyncBadge(null);
         this.showToast(`Strava sync applied: ${summary}. "Undo last sync" restores the previous state.`, 'success');
@@ -554,6 +622,7 @@
         return { ok: false, error: msg };
       } finally {
         this._syncBusy = false;
+        if (!this._stravaSyncPreview) this.releaseSyncDetail(); // a failed Apply leaves the dialog open and still needs them
         if (btn) btn.classList.remove('is-loading');
       }
     },
@@ -601,10 +670,12 @@
         const fetched = await this.fetchStravaRange(range, { quiet: true });
         const state = this.loadStravaSyncState();
         this._stravaSyncPreview = { range, choice: this._syncChoice, fetched, decisions: { ...state.decisions }, state };
+        await this.loadSyncDetail(this._stravaSyncPreview);
         this.replanStravaSync();
         await this.fetchStravaStreams(this._stravaSyncPreview);
       } catch (e) {
         this._stravaSyncPreview = null;
+        this.releaseSyncDetail();
         return false;
       } finally {
         this._syncBusy = false;
@@ -613,11 +684,12 @@
       const plan = this._stravaSyncPreview.plan;
       if (!this.stravaPlanIsRoutine(plan) || this.isPlaying || document.querySelector('.modal-overlay.open')) {
         this._stravaSyncPreview = null;
+        this.releaseSyncDetail();
         this.setStravaSyncBadge(plan);
         return false;
       }
       const r = await this.applyStravaSync();
-      if (!r.ok) this._stravaSyncPreview = null;
+      if (!r.ok) { this._stravaSyncPreview = null; this.releaseSyncDetail(); }
       return r.ok;
     },
 
@@ -642,6 +714,7 @@
         const range = S().rangeFor(this._syncChoice || S().normaliseChoice(null));
         const fetched = await this.fetchStravaRange(range, { detailBudget: 20, quiet: true });
         const state = this.loadStravaSyncState();
+        await this.loadSyncDetail({ range, fetched, decisions: state.decisions });
         const plan = S().plan({
           activities: fetched.activities, history: this.completedWorkouts, range,
           state: { merged: state.merged, decisions: state.decisions }, opts: this.syncOptions()
@@ -661,6 +734,7 @@
         return null; // a background check stays quiet; "Sync from Strava" shows real errors
       } finally {
         this._stravaAutoRunning = false;
+        if (!this._syncBusy && !this._stravaSyncPreview) this.releaseSyncDetail();
       }
     },
 
@@ -695,6 +769,7 @@
         await this.restoreSnapshot(last, { keepAfter: later });
         await VeloDB.deleteSetting(last.key);
         this.afterHistoryReplaced();
+        await this.settleRideDetail(this.completedWorkouts.filter(r => Array.isArray(r.samples) && r.samples.length));
         this.renderStravaSyncStatus();
         this.showToast(`Sync of ${when} undone - history restored.`, 'success');
         return { ok: true };

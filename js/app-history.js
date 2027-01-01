@@ -21,7 +21,7 @@
     return h > 0 ? `${h}h ${String(rem).padStart(2, '0')}m` : `${rem}m`;
   };
   /** Rows shown at first, and added by "Show more": fewer on a phone, where every row is a card. */
-  const pageSize = () => (window.matchMedia && window.matchMedia('(max-width: 700px)').matches ? 15 : 50);
+  const pageSize = () => (window.matchMedia && window.matchMedia('(max-width: 860px)').matches ? 15 : 50);
   /** Arrow and aria-sort on a sortable column header. */
   const markSortedHeader = (th, sorted, dir) => {
     th.classList.toggle('sorted-th', sorted);
@@ -228,16 +228,21 @@
       this.on(document.getElementById('btnRidePrev'), 'click', () => this.stepRideReview(1));
       this.on(document.getElementById('btnRideNext'), 'click', () => this.stepRideReview(-1));
       this.on(document.getElementById('calendarContentArea'), 'click', (e) => {
+        const gone = e.target.closest('[data-plan-del]');
+        if (gone) { e.stopPropagation(); this.deletePlanned(gone.dataset.planDel); return; }
         const del = e.target.closest('.btn-delete-cal-ride, .btn-delete-cal-ride-mini');
         if (del) { e.stopPropagation(); this.deleteRideFromCalendar(del.dataset.id); return; }
         const month = e.target.closest('[data-month]');
         if (month) { this.jumpToCalendarMonth(parseInt(month.dataset.year, 10), parseInt(month.dataset.month, 10)); return; }
-        if (e.target.closest('[data-training]')) { this.switchTab('training'); return; }
+        const own = e.target.closest('[data-training]');
+        if (own) { if (own.dataset.date && this.openPlanSession) this.openPlanSession(own.dataset.training, own.dataset.date); else this.switchTab('training'); return; }
         const loadPlanned = e.target.closest('[data-block-load-cal]');
         if (loadPlanned && this.loadBlockSession) { e.stopPropagation(); this.loadBlockSession(loadPlanned.dataset.blockLoadCal); return; }
         if (e.target.closest('[data-planned]')) { if (this.openTrainingPlan) this.openTrainingPlan(); else this.switchTab('ai-coach'); return; }
         const card = e.target.closest('[data-ride]');
-        if (card) this.showRideSummaryById(card.dataset.ride);
+        if (card) { this.showRideSummaryById(card.dataset.ride); return; }
+        const cell = e.target.closest('[data-cal-day]');
+        if (cell && this.showCalendarWeek) this.showCalendarWeek(cell.dataset.calDay);
       });
     },
 
@@ -337,6 +342,7 @@
         const list = Array.isArray(parsed) ? parsed : (parsed.history || parsed.rides || [parsed]);
         const known = new Set(this.completedWorkouts.map(r => r.id));
         const fresh = list.filter(r => r && r.date && !known.has(r.id));
+        fresh.forEach(r => { delete r.sampleSummary; }); // made again from the samples
         if (parsed.profiles && Array.isArray(parsed.profiles) && parsed.profiles.length && confirm('This backup includes rider profiles. Restore them too?')) {
           this.profiles = parsed.profiles;
           this.activeProfileId = this.profiles.some(p => p.id === parsed.activeProfileId) ? parsed.activeProfileId : this.profiles[0].id;
@@ -438,6 +444,7 @@
       document.querySelectorAll('#view-history .hist-panel').forEach(p => {
         p.hidden = p.dataset.histPanel !== key;
       });
+      if (key === 'sync' && this.renderHealthSyncCard) this.renderHealthSyncCard().catch(() => {});
     },
 
     clearHistoryFilters() {
@@ -784,7 +791,15 @@
       return segs.filter(g => g.samples.length >= 5);
     },
 
+    /** Opens a ride. One whose samples are still on the PC is shown once they are here; the last ride asked for wins. */
     showRideSummary(record, isNaturalEnd = false) {
+      const token = this._reviewToken = (this._reviewToken || 0) + 1;
+      if (!this.needsRideDetail(record)) { this.ensureRideDetail(record); return this.renderRideSummary(record, isNaturalEnd); }
+      this._reviewRideId = record.id;
+      return this.ensureRideDetail(record).then(() => { if (token === this._reviewToken) this.renderRideSummary(record, isNaturalEnd); });
+    },
+
+    renderRideSummary(record, isNaturalEnd = false) {
       this.destroyScrubChart();
       this._reviewRideId = record.id;
       const samples = record.samples || [];
@@ -828,7 +843,7 @@
 
       // Comparison vs the rider's previous 90 days
       const t = new Date(record.date).getTime();
-      const window90 = this.completedWorkouts.filter(r => r.id !== record.id && t - new Date(r.date).getTime() > 0 && t - new Date(r.date).getTime() <= 90 * 86400000);
+      const window90 = this.cyclingRides().filter(r => r.id !== record.id && t - new Date(r.date).getTime() > 0 && t - new Date(r.date).getTime() <= 90 * 86400000);
       const avgOf = (f) => { const v = window90.map(f).filter(x => x > 0); return v.length >= 3 ? v.reduce((a, b) => a + b, 0) / v.length : null; };
       const cmp = (val, base) => (val > 0 && base ? `<span class="delta ${val >= base ? 'up' : 'down'}">${val >= base ? '+' : ''}${Math.round(((val - base) / base) * 100)}% vs 90d avg</span>` : '');
       const npVal = record.np || record.avgWatts || 0;
@@ -1113,6 +1128,8 @@
     },
 
     exportRide(ride, kind) {
+      // A file without the recorded data would look complete, so there is none when it cannot be loaded.
+      if (this.needsRideDetail(ride)) return this.ensureRideDetail(ride).then(ok => { if (ok) this.exportRide(ride, kind); });
       const samples = ride.samples || [];
       const stem = VeloExport.fileStem(ride);
       if (!samples.length && kind !== 'csv') this.showToast('Summary-only ride: the file contains the session totals without trackpoints.', 'info');
@@ -1130,24 +1147,55 @@
     exportTcx() { this.exportSession('tcx'); },
     exportCsv() { this.exportSession('csv'); },
 
-    exportJson() {
-      const data = this.backupPayload();
-      this.downloadFile(`apex_velo_backup_${VeloMetrics.localDateKey(new Date())}.json`, JSON.stringify(data, null, 2), 'application/json');
+    async exportJson() {
+      const name = `apex_velo_backup_${VeloMetrics.localDateKey(new Date())}.json`;
+      if (window.VeloStorage?.onDemand) {
+        try {
+          await VeloStorage.flush();
+          await VeloStorage.request('/analytics-status'); // the PC answers, so the download can start
+        } catch (e) { return this.exportJsonFromPage(name); }
+        return this.downloadUrl(name, 'api/storage/export'); // straight from the database to the file, every sample included
+      }
+      this.downloadFile(name, JSON.stringify(this.backupPayload(), null, 2), 'application/json');
+    },
+
+    /** The same file from what the page holds, for when something could not be saved on the PC. */
+    async exportJsonFromPage(name) {
+      const { history, ...rest } = this.backupPayload();
+      const parts = [JSON.stringify(rest).slice(0, -1), ',"history":['];
+      let missing = 0;
+      for (let i = 0; i < history.length; i += 20) {
+        const batch = history.slice(i, i + 20), want = batch.filter(r => this.needsRideDetail(r));
+        const got = want.length ? await VeloStorage.rideSamples(want.map(r => r.id)).catch(() => new Map()) : new Map();
+        const texts = batch.map(({ sampleSummary, ...ride }) => { if (got.get(String(ride.id))?.length) ride.samples = got.get(String(ride.id)); return JSON.stringify(ride); });
+        missing += want.filter(r => !got.get(String(r.id))?.length).length;
+        parts.push(new Blob([i ? ',' : '', texts.join(',')]));
+      }
+      parts.push(']}');
+      this.downloadFile(name, new Blob(parts), 'application/json');
+      if (missing) this.showToast(`This file is not a full backup: the second-by-second data of ${missing} ride${missing === 1 ? '' : 's'} could not be read from this PC. It is still in the database; check that Apex Velo Lab is running and export again.`, 'error');
+      else this.showToast('Something is not saved on this PC yet, so the file was made from what is open here. It has every ride.', 'warning');
     },
 
     downloadFile(filename, content, type) {
       const blob = new Blob([content], { type });
+      const url = URL.createObjectURL(blob);
+      this.downloadUrl(filename, url);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    },
+
+    downloadUrl(filename, url) {
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
+      a.href = url;
       a.download = filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
     },
 
     // ------------------------------------------------------------- calendar --
     initCalendarEvents() {
+      if (this.initPlanCalendar) this.initPlanCalendar();
       const step = (d) => {
         if (this.calendarViewPreset === '1week') this.calendarWeekOffset += d;
         else if (this.calendarViewPreset === '1month') this.calendarMonthOffset += d;
@@ -1242,7 +1290,9 @@
 
     /** Period totals of the cycling records (strength and other activities are shown, not summed). */
     rollup(all) {
-      const rides = (all || []).filter(r => VeloMetrics.isCycling(r));
+      // Copies of one ride are judged over the whole history: a file's local-time start can sit on another day.
+      const copies = VeloDedupe.linkedCopies(this.completedWorkouts);
+      const rides = (all || []).filter(r => VeloMetrics.isCycling(r) && !copies.has(r));
       let tss = 0, sec = 0, kj = 0, dist = 0, npSum = 0, npN = 0;
       rides.forEach(r => {
         tss += r.tss || 0; sec += r.duration || 0; kj += r.kj || 0; dist += this.getRideDistanceKm(r);
@@ -1259,7 +1309,7 @@
       if (mini) {
         return `<div class="calendar-ride-card mini act-card act-${esc(r.activityType)}" data-ride="${esc(r.id)}" title="${esc(r.title)} (${a.label})" style="--zc:${a.color}">
           <div class="crc-row"><span class="crc-title"><svg class="ic ic-xs"><use href="#${a.icon}"/></svg>${esc(r.title)}</span><button type="button" class="btn-delete-cal-ride-mini" data-id="${esc(r.id)}" title="Delete">&times;</button></div>
-          <div class="crc-meta num">${this.fmtTime(r.duration)} - ${esc(load)}</div></div>`;
+          <div class="crc-meta num">${this.fmtTime(r.duration)} - ${esc(load)}</div>${this.planTickHtml ? this.planTickHtml(r.id, true) : ''}</div>`;
       }
       const lifts = r.activityType === 'strength' && typeof VeloStravaSync !== 'undefined' ? VeloStravaSync.mainLifts(r).slice(0, 3).join(', ') : '';
       return `<div class="calendar-ride-card act-card act-${esc(r.activityType)}" data-ride="${esc(r.id)}" style="--zc:${a.color}">
@@ -1267,6 +1317,7 @@
           <button type="button" class="btn-delete-cal-ride" data-id="${esc(r.id)}" title="Delete"><svg class="ic ic-xs"><use href="#i-trash"/></svg></button></div>
         <div class="crc-meta num"><span>${a.label} - ${this.fmtTime(r.duration)}</span><b>${esc(load)}</b></div>
         ${lifts || r.heavyLegs ? `<div class="crc-meta dim"><span>${esc(lifts)}</span>${r.heavyLegs ? '<span class="chip chip-xs act-heavy">heavy legs</span>' : ''}</div>` : ''}
+        ${this.planTickHtml ? this.planTickHtml(r.id) : ''}
       </div>`;
     },
 
@@ -1277,13 +1328,14 @@
       if (mini) {
         return `<div class="calendar-ride-card mini" data-ride="${esc(r.id)}" title="${esc(r.title)}" style="--zc:${band ? band.color : 'var(--line-strong)'}">
           <div class="crc-row"><span class="crc-title">${esc(r.title)}</span><button type="button" class="btn-delete-cal-ride-mini" data-id="${esc(r.id)}" title="Delete workout">&times;</button></div>
-          <div class="crc-meta num">${r.tss || 0} TSS${np ? ` - ${np}W` : ''}</div></div>`;
+          <div class="crc-meta num">${r.tss || 0} TSS${np ? ` - ${np}W` : ''}</div>${this.planTickHtml ? this.planTickHtml(r.id, true) : ''}</div>`;
       }
       return `<div class="calendar-ride-card" data-ride="${esc(r.id)}" style="--zc:${band ? band.color : 'var(--line-strong)'}">
         <div class="crc-row"><span class="crc-title" title="${esc(r.title)}">${esc(r.title)}</span>
           <button type="button" class="btn-delete-cal-ride" data-id="${esc(r.id)}" title="Delete workout"><svg class="ic ic-xs"><use href="#i-trash"/></svg></button></div>
         <div class="crc-meta num"><span>${np ? np + 'W' : '--'} - ${this.fmtTime(r.duration)}</span><b>${pos(r.tss) ? r.tss + ' TSS' : '--'}</b></div>
         <div class="crc-meta dim num"><span>${this.getRideDistanceKm(r) ? this.getRideDistanceKm(r) + ' km' : '--'}</span><span>${pos(r.kj) ? r.kj + ' kJ' : '--'}</span></div>
+        ${this.planTickHtml ? this.planTickHtml(r.id) : ''}
       </div>`;
     },
 
@@ -1303,7 +1355,10 @@
         byDay.get(k).push(r);
       });
       const todayKey = VeloMetrics.localDateKey(new Date());
-      const planned = this.plannedByDay ? this.plannedByDay() : new Map();
+      const track = this._planCal = this.planTrack ? this.planTrack() : null; // the rider's own dated plan next to what was done
+      const planned = this.plannedByDay ? this.plannedByDay(track) : new Map();
+      const panel = (unit, from, to) => { if (this.renderPlanPanel) this.renderPlanPanel(track, unit, from, to); };
+      if (this.schedulePlanAdjust) this.schedulePlanAdjust();
       const offset = { '1week': this.calendarWeekOffset, '1month': this.calendarMonthOffset, ytd: this.calendarYearOffset }[this.calendarViewPreset];
       if (btnToday) btnToday.toggleAttribute('data-now', !offset); // the phone hides "This week" while it is on screen
 
@@ -1320,9 +1375,9 @@
           const rides = byDay.get(k) || [];
           const plans = planned.get(k) || [];
           all.push(...rides);
-          plannedTss += plans.filter(p => p.status !== 'missed').reduce((a, p) => a + (p.tss || 0), 0);
+          plannedTss += plans.filter(p => p.status !== 'missed' && p.status !== 'skipped').reduce((a, p) => a + (p.tss || 0), 0);
           const r = this.rollup(rides);
-          return `<div class="calendar-day-col ${k === todayKey ? 'today' : ''}">
+          return `<div class="calendar-day-col ${k === todayKey ? 'today' : ''}" data-day="${k}">
             <div class="calendar-day-header"><span class="calendar-day-name">${day.toLocaleDateString('en-US', { weekday: 'short' })}</span><span class="calendar-day-date num">${day.getDate()}</span></div>
             ${this.recoveryStripHtml(k)}
             ${r.tss ? `<div class="day-load" style="--load:${Math.min(1, r.tss / 150)}"><span class="num">${Math.round(r.tss)} TSS</span></div>` : ''}
@@ -1332,6 +1387,7 @@
         }).join('');
         container.innerHTML = `<div class="calendar-grid" id="calendarGrid">${cols}</div>`;
         const r = this.rollup(all);
+        panel('week', VeloMetrics.localDateKey(days[0]), VeloMetrics.localDateKey(days[6]));
         this.updateCalendarRollups('Weekly TSS', r.tss, r.sec, r.kj, r.dist, r.rides, r.avgNp);
         this.updateRecoveryRollup(VeloMetrics.localDateKey(days[0]), VeloMetrics.localDateKey(days[6]), 'week');
         if (plannedTss > 0) {
@@ -1359,9 +1415,9 @@
           const plans = planned.get(k) || [];
           monthRides.push(...rides);
           const tss = rides.filter(r => VeloMetrics.isCycling(r)).reduce((a, r) => a + (r.tss || 0), 0);
-          cells += `<div class="cal-cell ${k === todayKey ? 'today' : ''}" style="--load:${Math.min(1, tss / 150)}">
-            <div class="cal-cell-head"><span class="num">${d}</span>${tss > 0 ? `<span class="cal-cell-tss num">${Math.round(tss)}</span>` : ''}</div>
-            ${this.recoveryStripHtml(k, true)}
+          const head = this.planDayHead ? this.planDayHead(k, d === 1 || (firstIdx + d - 1) % 7 === 0, rides, plans, tss) : `<div class="cal-cell-head"><span class="num">${d}</span>${tss > 0 ? `<span class="cal-cell-tss num">${Math.round(tss)}</span>` : ''}</div>`;
+          cells += `<div class="cal-cell ${k === todayKey ? 'today' : ''}" data-cal-day="${k}" style="--load:${Math.min(1, tss / 150)}">
+            ${head}${this.recoveryStripHtml(k, true)}${this.planDotsHtml ? this.planDotsHtml(rides, plans) : ''}
             ${rides.map(r => this.rideCardHtml(r, true)).join('')}${plans.map(p => this.plannedCardHtml(p, true)).join('')}
           </div>`;
         }
@@ -1381,6 +1437,7 @@
           </div>
           <div class="card"><div class="card-title"><span>Activities in ${monthName}</span><span class="chip chip-ghost num">${monthRides.length}</span></div>
             <div class="cal-list">${list || `<div class="empty-state">No rides in ${monthName}.</div>`}</div></div>`;
+        panel('month', VeloMetrics.localDateKey(new Date(y, m, 1)), VeloMetrics.localDateKey(new Date(y, m, daysInMonth)));
         const r = this.rollup(monthRides);
         this.updateCalendarRollups('Monthly TSS', r.tss, r.sec, r.kj, r.dist, r.rides, r.avgNp);
         this.updateRecoveryRollup(VeloMetrics.localDateKey(new Date(y, m, 1)), VeloMetrics.localDateKey(new Date(y, m, daysInMonth)), 'month');
@@ -1394,7 +1451,8 @@
         const months = Array.from({ length: 12 }, (_, i) => this.rollup(yearRides.filter(r => new Date(r.date).getMonth() === i)));
         const best = Math.max(1, ...months.map(m => m.tss));
         const names = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-        container.innerHTML = `<div class="cal-ytd-grid">${months.map((m, i) => `
+        const plan = (i) => (this.planMonthHtml ? this.planMonthHtml(track, `${year}-${String(i + 1).padStart(2, '0')}-01`, `${year}-${String(i + 1).padStart(2, '0')}-31`) : '');
+        container.innerHTML = `${this.planWeeksHtml ? this.planWeeksHtml(track, year) : ''}<div class="cal-ytd-grid">${months.map((m, i) => `
           <button type="button" class="cal-ytd-card" data-year="${year}" data-month="${i}" title="Open ${names[i]}">
             <div class="ytd-month-title"><span>${names[i]}</span><span class="chip chip-ghost num">${m.rides} ${m.rides === 1 ? 'ride' : 'rides'}</span></div>
             <div class="ytd-stats">
@@ -1403,8 +1461,9 @@
               <div><small>Distance</small><b class="num">${m.dist.toFixed(0)} km</b></div>
               <div><small>Avg NP</small><b class="num">${m.avgNp ? Math.round(m.avgNp) + 'W' : '--'}</b></div>
             </div>
-            <div class="ytd-progress-wrap"><div class="ytd-progress-bar"><div class="ytd-progress-fill" style="width:${(m.tss / best) * 100}%"></div></div><small class="num">${Math.round((m.tss / best) * 100)}% of best month</small></div>
+            ${plan(i) || `<div class="ytd-progress-wrap"><div class="ytd-progress-bar"><div class="ytd-progress-fill" style="width:${(m.tss / best) * 100}%"></div></div><small class="num">${Math.round((m.tss / best) * 100)}% of best month</small></div>`}
           </button>`).join('')}</div>`;
+        panel('year', `${year}-01-01`, `${year}-12-31`);
         const r = this.rollup(yearRides);
         this.updateCalendarRollups('Year TSS', r.tss, r.sec, r.kj, r.dist, r.rides, r.avgNp);
         this.updateRecoveryRollup(`${year}-01-01`, `${year}-12-31`, 'year');
@@ -1412,6 +1471,7 @@
         if (btnPrev) btnPrev.style.display = 'none';
         if (btnNext) btnNext.style.display = 'none';
         if (btnToday) btnToday.style.display = 'none';
+        panel('all', '1970-01-01', '2999-12-31');
         const r = this.rollup(this.completedWorkouts);
         if (titleEl) titleEl.textContent = `All-time (${r.rides} rides)`;
         const peak = this.cyclingRides().reduce((m, x) => Math.max(m, x.maxWatts || 0), 0);
