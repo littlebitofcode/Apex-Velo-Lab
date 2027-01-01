@@ -165,7 +165,7 @@ Creating your own API application requires a Strava subscription under the [curr
 
 The secret stays in `.env`; the access tokens are stored in `.strava-tokens.json` in the app folder (never served to the browser, listed in `.gitignore`) and are refreshed automatically. *Disconnect Strava* in the panel revokes access and deletes them.
 
-**Workout image.** Strava's API does not let personal apps attach photos (only partner apps such as Zwift can). So every send also creates a workout image (stats, power trace in zone colours, target, heart rate, time in zone, peaks, L/R balance), saves it to your Downloads and copies it to the clipboard. In the Strava activity choose *Add photos* and drop it in. *Copy image* / *Save image* in the panel repeat that at any time.
+**Share card.** Strava's API does not let personal apps attach photos (only partner apps such as Zwift can). So every send also draws the ride's [share card](#share-card-strava-instagram-messages) in the style you last picked (Full or Minimal), saves it to your Downloads and copies it to the clipboard. In the Strava activity choose *Add photos* and drop it in. *Copy image* / *Save image* in the panel repeat that at any time.
 
 What is uploaded: the ride's FIT file (per-second power, cadence, heart rate, speed, distance and L/R balance, validated with Garmin's FIT SDK), the workout title, the trainer flag, and a short description (avg/NP power, IF, TSS, heart rate, balance, work). Only rides recorded with per-second data can be sent; summary-only imports cannot.
 
@@ -241,7 +241,7 @@ The PC keeps the Bluetooth sensors and runs the ride; your phone becomes a live 
 2. Start `Launch-Apex-Velo.bat` as usual and open the app on the PC, then **Settings > Phone view**. It shows a QR code and the phone address, e.g. `http://192.168.1.23:8080/live.html#pair=...`. The `#pair=` part pairs the phone: without it a device on the same Wi-Fi cannot see the ride, send commands or download ride files.
 3. On the iPhone (same Wi-Fi, not mobile data) scan the code or open that address in Safari, then **Share > Add to Home Screen** for a full-screen "Apex Live" icon. **Unpair all phones** in the same place makes a new code if a link was shared or a phone lost.
 
-The AI coach, Ask, Strava and saved data are only available to the app on the PC itself, never over the Wi-Fi.
+Ask, Strava and saved data are only available to the app on the PC itself, never over the Wi-Fi. A paired phone can read the list of workouts and ask the coach for one; the PC does the asking, and the AI key stays there.
 
 The phone has three main views: **Ride**, **Pedaling** and **Devices**. Tap the tabs or swipe sideways; the phone remembers the last view. Only Pedaling has a view switch. Each screen fits without vertical scrolling on small phones and in landscape.
 
@@ -254,6 +254,14 @@ The phone has three main views: **Ride**, **Pedaling** and **Devices**. Tap the 
 Chrome forgets a sensor it has not seen for a few minutes (and every sensor when it restarts), and then refuses to reconnect it with *Bluetooth Device is no longer in range* - however close it is. So a connect from the phone listens for the sensor first (up to 12 s, even with the PC window minimised) and connects the moment it shows up: wake it before you tap (turn the cranks, put the strap on). A sensor that stays silent shows *Not found nearby* instead of three failed tries. This relies on Chrome's `chrome://flags/#enable-web-bluetooth-new-permissions-backend` (Enabled); without it the phone can only reconnect sensors picked since the PC page last loaded, and asks for **Pair now** otherwise.
 
 Before you press Start (and while paused) the phone already shows live heart rate, power and cadence from connected devices; nothing is recorded until the ride runs.
+
+**Ride without going to the PC.** With the server running (see [always on](LOCAL-SETUP.md#always-on)) the phone is enough, at home or over Tailscale:
+
+1. If the app is not open on the PC, the phone says so and **Open it on the PC** opens it there, in a Chrome window of its own (Edge if there is no Chrome; `APEX_BROWSER` in the environment names another). The PC must be on, awake and signed in; a locked screen is fine.
+2. **Choose workout** shows your library (types, search, your saved workouts), and under **Coach** you ask for a workout in your own words, or leave it empty and the coach decides from your form. It is made in the same coach chat as on the PC, so "shorter" changes the last one. **Use this workout** loads it on the PC.
+3. **Devices > Connect all**, then **START**. **Disconnect all** (tap twice) lets every device go again, also one that is still connecting.
+
+**Choose workout** takes the place of the step buttons before a ride and after one. A ride under way, also a paused one, is never replaced from the phone. Gym sessions are asked for in the app's Coach tab. `tests/phone-pick-browser.cjs` covers all of this.
 
 **Controls on display.** *Settings > Ride screen* has a switch for each group of ride controls - **Intensity** (easier / harder), **Interval length** (−30 s / +30 s on the current step) and **Next step** - and the cockpit dock, Zen and the phone view show only the ones switched on. Keyboard shortcuts keep working for hidden controls.
 
@@ -353,6 +361,7 @@ Say what you want: "push day, 45 minutes", "tailor today, I have a long ride tom
 - **Pick a period** under Options (7 days, 4 weeks, 6 weeks, 3 months, 6 months, 1 year, all history or custom dates) and **ask in your own words** - or tap a suggested question such as *Am I recovering well enough?* Follow-up questions keep the conversation; changing the period mid-chat applies from the next question and the thread notes it.
 - **What the AI sees** is a compact text summary of that period, built on your PC from measured data only: rider settings, today's fitness / strain / freshness, the CP model, period totals against the period before, a week-by-week table, power bests (period and all-time), time in power zones, efficiency and heart-rate drift, pedal balance, FTP changes, weekly resting HR / HRV / sleep from Apple Health, other activities, and one line per ride. Open **What the AI sees** under the period to read the exact text. Very long periods list fewer of the oldest rides (the totals still include them).
 - **Answers** are short and plain-English, with the numbers that back them; they are not medical advice. Copy any answer with one click; **Clear** starts over. The chat is kept in this browser only.
+- **Internet search.** The coach also answers general questions and looks things up online when an answer needs it (race dates, products, research, weather, news). Sources are links in the answer. Each search is a separate request that holds only the search words, never your training data, and uses your AI provider's own web search, which the provider bills per search on top of the tokens; a question uses at most 4. Turn it off under **Options > Search the internet when a question needs it**. It works through the app's server (also from a paired phone); the Android app on its own key and the PowerShell fallback server answer without it.
 - **Engine:** the same Claude, Gemini or ChatGPT model and effort chosen in **Settings > AI engine**; the key stays on the local server. The summary is sent as a cached block, so follow-up questions about the same period cost less. On Claude Opus 5.5, if the safety system declines a request, the server lets Claude answer with the default fallback model instead of failing (the request carries `fallbacks: "default"`); older API versions that reject this are retried without it.
 
 ### Analytics - progression dashboard
@@ -402,6 +411,7 @@ scripts/resolve-runtime.ps1  Checks Node/SQLite or downloads a verified portable
 scripts/sqlite-store.cjs     Transactional SQLite storage and verified snapshot backups
 scripts/sqlite-analytics.cjs The same data as tables to look things up in: per second, lap, set, night and reading
 scripts/ai-tools.cjs         The read-only lookups the AI coach may make in those tables
+scripts/web-search.cjs       The coach's internet search, with links to its sources
 scripts/store-rules.cjs      What rides, settings and restore points must look like to be stored
 scripts/ride-summaries.cjs   Per-ride summaries for the analytics, kept beside the rides
 scripts/snapshot-file.cjs    Writes and checks snapshot files a ride at a time; snapshot-worker.cjs runs it on a thread
@@ -458,7 +468,7 @@ js/
   app-training.js     My Training page, check-in, planned sessions on the calendar, the plan for the coach (mixin)
   app-plan-calendar.js  the dated plan in the Calendar: planned and done, goals, changes with undo (mixin)
   app-year-plan.js    My Training with a dated plan: file, year ridge, coach card, weekly review, coach chat (mixin)
-  app-strava.js       Send to Strava: upload, status per ride, workout image (mixin)
+  app-strava.js       Send to Strava: upload, status per ride, share card for the activity (mixin)
   velo-dedupe.js      Fuzzy duplicate detection (start, overlap, duration, distance, energy)
   velo-strava-sync.js Sync from Strava: range, 3-layer dedupe, power streams, refresh plan, validation (pure logic)
   app-strava-sync.js  Sync from Strava UI: preview + streams, restore points, atomic apply, undo, background check (mixin)

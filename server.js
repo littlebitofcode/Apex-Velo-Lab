@@ -630,7 +630,8 @@ async function callGemini(reqBody, model, signal) {
     model: data.modelVersion || model,
     stopReason: cand.finishReason === 'MAX_TOKENS' ? 'max_tokens' : String(cand.finishReason || '').toLowerCase(),
     usage: { input_tokens: um.promptTokenCount || 0, output_tokens: (um.candidatesTokenCount || 0) + (um.thoughtsTokenCount || 0) },
-    rawParts: parts
+    rawParts: parts,
+    grounding: cand.groundingMetadata
   };
 }
 
@@ -727,6 +728,11 @@ function tryLoadDbTools() {
   }
 }
 
+/** The coach's internet search, loaded when a question may use it; null where the script is missing. */
+function tryLoadWebSearch() {
+  try { return require('./scripts/web-search.cjs'); } catch { return null; }
+}
+
 function addAskUsage(acc, u) {
   if (!u) return acc;
   acc.input_tokens += u.input_tokens || 0;
@@ -760,7 +766,7 @@ async function runClaudeWithTools(reqBody, dbTools, signal, { rounds = ASK_MAX_T
     reqBody.messages.push({ role: 'assistant', content: out.contentBlocks });
     const results = [];
     for (const tc of calls) {
-      const result = aiTools.executeTool(store, tc.name, tc.input || {});
+      const result = await aiTools.executeTool(store, tc.name, tc.input || {});
       toolsUsed.push({ name: tc.name });
       results.push({ type: 'tool_result', tool_use_id: tc.id, content: aiTools.resultText(result) });
     }
@@ -789,7 +795,7 @@ async function runGeminiWithTools(reqBody, model, dbTools, signal, { rounds = AS
     const responses = [];
     for (const p of calls) {
       const fc = p.functionCall;
-      const result = aiTools.executeTool(store, fc.name, fc.args || {});
+      const result = await aiTools.executeTool(store, fc.name, fc.args || {});
       toolsUsed.push({ name: fc.name });
       responses.push({ functionResponse: { name: fc.name, response: { result: JSON.parse(aiTools.resultText(result)) } } });
     }
@@ -817,11 +823,45 @@ async function runOpenAiWithTools(reqBody, dbTools, signal, { rounds = ASK_MAX_T
     for (const fc of calls) {
       let args = {};
       try { args = typeof fc.arguments === 'string' ? JSON.parse(fc.arguments || '{}') : (fc.arguments || {}); } catch {}
-      const result = aiTools.executeTool(store, fc.name, args);
+      const result = await aiTools.executeTool(store, fc.name, args);
       toolsUsed.push({ name: fc.name });
       reqBody.input.push({ type: 'function_call_output', call_id: fc.call_id, output: aiTools.resultText(result) });
     }
   }
+}
+
+/** One web search by the rider's AI provider, in a request of its own that holds only the search words (scripts/web-search.cjs). */
+async function searchWeb(webSearch, provider, model, query, signal) {
+  const ask = webSearch.SEARCH_INSTRUCTIONS;
+  if (provider === 'gemini') {
+    const out = await callGemini({
+      systemInstruction: { parts: [{ text: ask }] },
+      contents: [{ role: 'user', parts: [{ text: query }] }],
+      tools: [{ googleSearch: {} }],
+      generationConfig: { maxOutputTokens: 8000, thinkingConfig: geminiThinking(model, 'low') }
+    }, model, signal);
+    return out.error ? out : { ...webSearch.readGemini(out.text, out.grounding), usage: out.usage };
+  }
+  if (provider === 'openai') {
+    const out = await callOpenAi({ ...buildOpenAiRequest(ask, [{ role: 'user', content: query }], model, 'low', false), max_output_tokens: 8000, tools: [{ type: 'web_search' }] }, signal);
+    return out.error ? out : { ...webSearch.readOpenAi(out.rawOutput), usage: out.usage };
+  }
+  const body = claudeThinking({
+    model, max_tokens: 8000, system: ask,
+    messages: [{ role: 'user', content: query }],
+    // Called directly, without code execution around it: that works on every Claude model.
+    tools: [{ type: 'web_search_20260318', name: 'web_search', max_uses: 3, allowed_callers: ['direct'] }]
+  }, model, 'low');
+  const blocks = [], usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0 };
+  for (let turn = 0; turn < 3; turn++) { // a long search pauses, and goes on when it is sent back as it is
+    const out = await callClaude(body, signal);
+    if (out.error) return out;
+    addAskUsage(usage, out.usage);
+    blocks.push(...out.contentBlocks);
+    if (out.stopReason !== 'pause_turn') break;
+    body.messages.push({ role: 'assistant', content: out.contentBlocks });
+  }
+  return { ...webSearch.readClaude(blocks), usage };
 }
 
 /** POST /api/ask - free questions about the rider's own training data, answered by Claude, Gemini or ChatGPT. */
@@ -840,12 +880,16 @@ async function handleAsk(req, res) {
   // res, not req: the request's 'close' has already fired once its body was read, so it never reports a cancel.
   res.on('close', () => { if (!res.writableEnded) ac.abort(); });
   const t0 = Date.now();
+  const webSearch = input.webSearch === true ? tryLoadWebSearch() : null;
+  if (webSearch) v.messages = v.messages.map(m => (m.role === 'assistant' ? { ...m, content: webSearch.withoutNumberLinks(m.content) || m.content } : m));
+  const web = webSearch ? webSearch.withWebSearch(dbTools, (query) => searchWeb(webSearch, provider, model, query, ac.signal)) : null;
+  const tools = web || dbTools;
   try {
     let out;
-    if (dbTools) {
-      if (provider === 'gemini') out = await runGeminiWithTools(buildGeminiAskRequest(v.messages, v.context, effort, model), model, dbTools, ac.signal);
-      else if (provider === 'openai') out = await runOpenAiWithTools(buildOpenAiAskRequest(v.messages, v.context, model, effort), dbTools, ac.signal);
-      else out = await runClaudeWithTools(buildClaudeAskRequest(v.messages, v.context, model, effort), dbTools, ac.signal);
+    if (tools) {
+      if (provider === 'gemini') out = await runGeminiWithTools(buildGeminiAskRequest(v.messages, v.context, effort, model), model, tools, ac.signal);
+      else if (provider === 'openai') out = await runOpenAiWithTools(buildOpenAiAskRequest(v.messages, v.context, model, effort), tools, ac.signal);
+      else out = await runClaudeWithTools(buildClaudeAskRequest(v.messages, v.context, model, effort), tools, ac.signal);
     } else if (provider === 'gemini') out = await callGemini(buildGeminiAskRequest(v.messages, v.context, effort, model), model, ac.signal);
     else if (provider === 'openai') out = await callOpenAi(buildOpenAiAskRequest(v.messages, v.context, model, effort), ac.signal);
     else {
@@ -858,7 +902,8 @@ async function handleAsk(req, res) {
       return sendJson(res, 502, { error: out.error, upstreamStatus: out.upstreamStatus });
     }
     const refused = out.stopReason === 'refusal' && !out.text.trim();
-    const text = refused ? 'I can\'t answer that one. Try asking it another way, or about a specific part of your training.' : out.text;
+    const text = refused ? 'I can\'t answer that one. Try asking it another way, or about a specific part of your training.' : web ? web.finish(out.text) : out.text;
+    if (web) addAskUsage(out.usage, web.usage);
     const toolsUsed = Array.isArray(out.toolsUsed) ? out.toolsUsed : [];
     console.log(`[ask] ${out.model} (${MODELS[model].adaptive ? effort : 'budget'}) ${((Date.now() - t0) / 1000).toFixed(1)} s, ${out.usage.input_tokens} in (${out.usage.cache_read_input_tokens || 0} cached) / ${out.usage.output_tokens} out tokens${toolsUsed.length ? `, tools=${toolsUsed.length}` : ''}, stop=${out.stopReason}`);
     return sendJson(res, 200, { text, refused, provider, model: out.model, effort: MODELS[model].adaptive ? effort : null, stopReason: out.stopReason, usage: out.usage, ...(toolsUsed.length ? { toolsUsed } : {}) });
@@ -1427,12 +1472,18 @@ async function handleHevy(req, res, urlPath, query) {
 // publish), so a command is never lost on a dropped connection and never applied twice.
 const LIVE_CMDS = new Set(['toggle', 'skip', 'interval-plus', 'interval-minus', 'bias-up', 'bias-down', 'bias-reset', 'watts-up', 'watts-down', 'stand', 'spin-more', 'spin-finish',
   'connect-trainer', 'connect-pedals', 'connect-hr', 'connect-fan', 'disconnect-trainer', 'disconnect-pedals', 'disconnect-hr', 'disconnect-fan', 'connect-all', 'connect-stop', 'pair-cancel', 'calibrate-pedals',
-  'fan-0', 'fan-25', 'fan-50', 'fan-75', 'fan-100', 'fan-mode-manual', 'fan-mode-hr', 'fan-mode-power']);
+  'fan-0', 'fan-25', 'fan-50', 'fan-75', 'fan-100', 'fan-mode-manual', 'fan-mode-hr', 'fan-mode-power',
+  'load-workout', 'coach-workout', 'load-coach']);
+// Commands that carry a text: the longest it may be. load-workout: a workout's id; coach-workout: the rider's words (may be
+// empty: the coach decides); load-coach: the id of the workout the coach made.
+const LIVE_ARG_CMDS = new Map([['load-workout', 200], ['coach-workout', 500], ['load-coach', 100]]);
+const LIVE_WORKOUTS_MAX_BYTES = 4 * 1024 * 1024;
+const LIVE_OPEN_WAIT_MS = 20000; // how long a page opened from the phone may take before it can be asked for again
 const LIVE_HOLD_MS = 2500;
 const LIVE_CMD_HOLD_MS = 20000;
 const LIVE_MAX_WAITERS = 8;
 const LIVE_CMD_TTL_MS = 10000;
-const live = { snapshot: null, at: 0, seq: 0, cmds: [], cmdId: Date.now(), waiters: [], cmdWaiter: null, fit: null, cards: null }; // ids keep rising across restarts
+const live = { snapshot: null, at: 0, seq: 0, cmds: [], cmdId: Date.now(), waiters: [], cmdWaiter: null, fit: null, cards: null, workouts: null, openedAt: 0 }; // ids keep rising across restarts
 const LIVE_FIT_MAX_BYTES = 16 * 1024 * 1024;
 const LIVE_CARD_MAX_BYTES = 12 * 1024 * 1024;
 const LIVE_CARD_STYLES = new Set(['full', 'minimal']);
@@ -1442,7 +1493,7 @@ const JPEG_SIGNATURE = Buffer.from([0xff, 0xd8, 0xff]);
 function liveState() {
   const fit = live.fit ? { id: live.fit.id, filename: live.fit.filename, url: '/api/live/fit?id=' + encodeURIComponent(live.fit.id) } : null;
   const cards = live.cards ? { id: live.cards.id, styles: Object.keys(live.cards.images) } : null;
-  return { snapshot: live.snapshot, ageMs: live.at ? Date.now() - live.at : null, pending: live.cmds.length, seq: live.seq, fit, cards };
+  return { snapshot: live.snapshot, ageMs: live.at ? Date.now() - live.at : null, pending: live.cmds.length, seq: live.seq, fit, cards, workouts: live.workouts ? live.workouts.rev : null };
 }
 function releaseLiveWaiters() {
   const ws = live.waiters; live.waiters = [];
@@ -1787,12 +1838,35 @@ async function handleHealth(req, res, urlPath, query) {
   return sendJson(res, req.method === 'GET' || req.method === 'POST' ? 404 : 405, { error: 'Not found' });
 }
 
+/**
+ * Opens a page of this app in the browser on this PC; resolves when the browser has started. `appWindow`: in a window of its
+ * own, where the page is always the window's active tab, so Chrome does not put it to sleep during a ride.
+ */
+function openBrowser(url, { appWindow = false } = {}) {
+  const { spawn } = require('child_process');
+  let cmd = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
+  const page = appWindow ? `--app=${url}` : url;
+  if (process.env.APEX_BROWSER) cmd = [process.env.APEX_BROWSER, [page]];
+  else if (process.platform === 'win32') {
+    // Chrome first: it has the Web Bluetooth permissions the rider gave.
+    const bases = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean);
+    const candidates = [...bases.map(b => path.join(b, 'Google', 'Chrome', 'Application', 'chrome.exe')),
+      ...bases.map(b => path.join(b, 'Microsoft', 'Edge', 'Application', 'msedge.exe'))];
+    const browser = candidates.find(f => fs.existsSync(f)); if (browser) cmd = [browser, [page]];
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd[0], cmd[1], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.once('error', reject);
+    child.once('spawn', () => { child.unref(); resolve(); });
+  });
+}
+
 async function handleLive(req, res, urlPath) {
   if (!isLocalRequest(req)) return sendJson(res, 403, { error: 'Forbidden' });
   const query = new URL(req.url, 'http://localhost').searchParams;
-  // Publishing the live screen and collecting commands is for the PC app; reading it and sending commands
+  // Publishing the live screen (and the workouts to choose from) and collecting commands is for the PC app; reading it and sending commands
   // needs the PC or a paired phone.
-  const pcOnly = (urlPath === '/api/live' && req.method === 'POST') || urlPath === '/api/live/cmds' || ((urlPath === '/api/live/fit' || urlPath === '/api/live/card') && req.method === 'POST');
+  const pcOnly = (urlPath === '/api/live' && req.method === 'POST') || urlPath === '/api/live/cmds' || (['/api/live/fit', '/api/live/card', '/api/live/workouts'].includes(urlPath) && req.method === 'POST');
   if (pcOnly ? !isPcRequest(req) : !isPairedPhone(req, query)) {
     return pcOnly ? sendJson(res, 403, { error: 'Only the app on this PC can do this.' })
       : sendJson(res, 401, { error: 'This phone is not paired. Open the address from Settings > Phone view on the PC.', needsPairing: true });
@@ -1852,6 +1926,28 @@ async function handleLive(req, res, urlPath) {
     releaseLiveWaiters();
     return;
   }
+  if (urlPath === '/api/live/workouts') {
+    // The workout library as the PC app has it, for the phone's Choose workout.
+    if (req.method === 'GET') return live.workouts ? sendJson(res, 200, live.workouts) : sendJson(res, 404, { error: 'The workouts are not here yet. Keep the app open on the PC.' });
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' });
+    const rev = query.get('rev');
+    let list;
+    try { list = JSON.parse(await readBody(req, LIVE_WORKOUTS_MAX_BYTES)); } catch (e) { return sendJson(res, e.status || 400, { error: e.status ? e.message : 'Invalid JSON.' }); }
+    if (!/^[a-z0-9]{1,40}$/.test(rev || '') || !Array.isArray(list)) return sendJson(res, 400, { error: 'Invalid workout list.' });
+    live.workouts = { rev, list };
+    return sendJson(res, 200, { ok: true });
+  }
+  if (urlPath === '/api/live/open') {
+    // The phone opens the app on this PC, so a ride needs nobody at the PC. Always this app's own page, nothing the phone names.
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' });
+    const now = Date.now();
+    if (live.at && now - live.at < 5000) return sendJson(res, 200, { ok: true, open: true });
+    if (now - live.openedAt < LIVE_OPEN_WAIT_MS) return sendJson(res, 200, { ok: true, opening: true });
+    live.openedAt = now;
+    try { await openBrowser(`http://localhost:${PORT}/`, { appWindow: true }); }
+    catch (e) { live.openedAt = 0; return sendJson(res, 500, { error: 'Chrome could not be opened on the PC.' }); }
+    return sendJson(res, 200, { ok: true, opening: true });
+  }
   if (urlPath === '/api/live') {
     if (req.method === 'GET') {
       const after = query.get('after');
@@ -1875,7 +1971,7 @@ async function handleLive(req, res, urlPath) {
       const ack = body && Number.isFinite(body.cmdAck) ? body.cmdAck : null;
       if (ack !== null) live.cmds = live.cmds.filter(c => c.id > ack);
       const cmds = ack !== null ? pendingLiveCmds(ack) : live.cmds.splice(0); // no ack: an older app, hand over once
-      sendJson(res, 200, { cmds, fitId: live.fit ? live.fit.id : null, cards: live.cards ? { id: live.cards.id, styles: Object.keys(live.cards.images) } : null });
+      sendJson(res, 200, { cmds, fitId: live.fit ? live.fit.id : null, cards: live.cards ? { id: live.cards.id, styles: Object.keys(live.cards.images) } : null, workouts: live.workouts ? live.workouts.rev : null });
       releaseLiveWaiters();
       return;
     }
@@ -1899,9 +1995,11 @@ async function handleLive(req, res, urlPath) {
     try { body = JSON.parse(await readBody(req, 1024)); } catch (e) { return sendJson(res, 400, { error: 'Invalid JSON.' }); }
     const cmd = body && body.cmd;
     if (!LIVE_CMDS.has(cmd)) return sendJson(res, 400, { error: 'Unknown command' });
+    const max = LIVE_ARG_CMDS.get(cmd), arg = max ? body.arg ?? '' : undefined;
+    if (max && (typeof arg !== 'string' || arg.length > max || (!arg && cmd !== 'coach-workout'))) return sendJson(res, 400, { error: arg.length > max ? `Please keep it under ${max} characters.` : 'Invalid command' });
     if (!live.at || Date.now() - live.at > 10000) return sendJson(res, 409, { error: 'The app on the PC is not open.' });
     let id = null;
-    if (live.cmds.length < 20) { id = ++live.cmdId; live.cmds.push({ id, cmd, at: Date.now() }); }
+    if (live.cmds.length < 20) { id = ++live.cmdId; live.cmds.push({ id, cmd, ...(max ? { arg } : {}), at: Date.now() }); }
     deliverLiveCmds();
     return sendJson(res, 200, { ok: true, id }); // the phone shows the result at once and knows when the PC has applied it (cmdAck)
   }
@@ -2171,7 +2269,7 @@ function createServer() {
       const query = new URL(req.url, 'http://localhost').searchParams;
       return handleHealth(req, res, urlPath, query).catch((e) => { if (!res.headersSent) sendJson(res, 500, { error: e.message }); });
     }
-    if (urlPath === '/api/live' || urlPath === '/api/live/cmd' || urlPath === '/api/live/cmds' || urlPath === '/api/live/fit' || urlPath === '/api/live/card') {
+    if (urlPath === '/api/live' || urlPath.startsWith('/api/live/')) {
       return handleLive(req, res, urlPath).catch((e) => { if (!res.headersSent) sendJson(res, 500, { error: e.message }); });
     }
     if (urlPath.startsWith('/api/sync/')) {
@@ -2271,16 +2369,7 @@ if (require.main === module) {
       : 'AI Coach: no API key for the default provider - the offline engine is used until you add one.');
     console.log('Press Ctrl+C to stop.');
     if (process.argv.includes('--open') && !process.env.APEX_NO_BROWSER) {
-      const { spawn } = require('child_process');
-      let cmd = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
-      if (process.platform === 'win32') {
-        // Preserve the Windows launcher's Web Bluetooth browser preference.
-        const bases = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean);
-        const candidates = [...bases.map(b => path.join(b, 'Google', 'Chrome', 'Application', 'chrome.exe')),
-          ...bases.map(b => path.join(b, 'Microsoft', 'Edge', 'Application', 'msedge.exe'))];
-        const browser = candidates.find(f => fs.existsSync(f)); if (browser) cmd = [browser, [url]];
-      }
-      try { spawn(cmd[0], cmd[1], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch (e) { /* open it manually */ }
+      openBrowser(url).catch(() => { /* open it manually */ });
     }
   });
 }
